@@ -45,13 +45,15 @@ from druks.accounts.enums import Role
 from druks.accounts.models import Account, PersonalAccessToken
 from druks.agents.models import Agent, AgentChannel
 from druks.api import runs
-from druks.app_server import actions, apps, events, install, routes, steps
+from druks.app_server import actions, apps, events, routes
 from druks.app_server import client as app_server_client
 from druks.app_server.apps import connect_app_server
 from druks.app_server.client import AppServerClient
 from druks.app_server.copies import read_run_copies
 from druks.app_server.exceptions import AppServerDownError
+from druks.app_server.install import install
 from druks.app_server.models import Action, Receipt
+from druks.app_server.runs import operations, steps
 from druks.apps.loader import mount
 from druks.chat.app import Chat
 from druks.chat.constants import CONVERSATION_HEADER
@@ -1019,7 +1021,7 @@ def hosts(monkeypatch):
 def override(monkeypatch):
     """What a repository gives in place of a template."""
     override = AsyncMock(return_value=None)
-    monkeypatch.setattr("druks.app_server.instructions.resolve_override", override)
+    monkeypatch.setattr("druks.app_server.runs.instructions.resolve_override", override)
     return override
 
 
@@ -1080,7 +1082,7 @@ async def test_an_approval_that_the_app_server_cannot_check_leaves_the_question_
     run = await wait_for(engine, run_id, RunState.PARKED, RunState.FAILED)
 
     with monkeypatch.context() as away:
-        away.setattr(AppServerClient, "_request", AsyncMock(side_effect=AppServerDownError("away")))
+        away.setattr(AppServerClient, "_send", AsyncMock(side_effect=AppServerDownError("away")))
         with pytest.raises(InvalidChoiceError, match="The app errands does not answer now"):
             await answer_the_ask(engine, run, "continue", {})
 
@@ -1990,15 +1992,15 @@ async def test_a_retry_after_a_changed_step_of_a_called_workflow_starts_it_only_
 ):
     before = len(await list_runs(engine, "test-a-person"))
     hosts.script = printing({"grade": "A"})
-    take_step = apps.take_step
+    request_next_answer = operations.request_next_answer
 
-    async def meet_a_changed_step(run, call):
+    async def meet_a_changed_step(run, request):
         if run.kind == "test-a-person":
             raise dbos_error.DBOSUnexpectedStepError(run.workflow_id, 1, "new", "old")
-        return await take_step(run, call)
+        return await request_next_answer(run, request)
 
     with monkeypatch.context() as changed:
-        changed.setattr(apps, "take_step", meet_a_changed_step)
+        changed.setattr(operations, "request_next_answer", meet_a_changed_step)
         run = await run_to_end(engine, "ask-for-a-test", person="op@example.com")
     assert run.state == RunState.FAILED
 
@@ -2111,7 +2113,7 @@ def save_start(
 
 async def enqueue_remaining(engine) -> None:
     async with session_scope(engine) as session:
-        await actions.enqueue_remaining(session)
+        await actions.enqueue_remaining_actions(session)
 
 
 async def wait_until(is_true) -> None:
@@ -2179,7 +2181,7 @@ async def test_an_action_waits_for_the_app_server_that_declares_its_workflow(
 ):
     items = get_app("probe").workflows._items
     asked = items.pop("probe.ask")
-    monkeypatch.setattr(install, "is_starting", lambda: "probe.ask" not in items)
+    monkeypatch.setattr(install, "is_waiting_for_app_server", lambda: "probe.ask" not in items)
     try:
         run_id = save_start(apps_engine, account_id, counter.subject)
         await enqueue_remaining(engine)
@@ -2383,7 +2385,7 @@ async def test_a_timer_waits_for_the_app_server_that_declares_its_workflow(
     passed = datetime.now(UTC) - timedelta(minutes=1)
     items = get_app("diary").workflows._items
     opened = items.pop(OPEN)
-    monkeypatch.setattr(install, "is_starting", lambda: OPEN not in items)
+    monkeypatch.setattr(install, "is_waiting_for_app_server", lambda: OPEN not in items)
 
     async def connect() -> None:
         await asyncio.sleep(1)
@@ -2637,8 +2639,8 @@ async def test_a_tick_fails_when_the_app_server_gives_no_answer_and_the_next_one
 @pytest.fixture
 def stop_before_delete(monkeypatch):
     """Web stops after it did an action, and before it deletes the row."""
-    hang, is_working = hang_once(actions._delete)
-    monkeypatch.setattr(actions, "_delete", hang)
+    hang, is_working = hang_once(actions._delete_action)
+    monkeypatch.setattr(actions, "_delete_action", hang)
     return is_working
 
 
@@ -2905,13 +2907,13 @@ async def test_the_errors_of_a_route_are_those_of_web(engine, client, apps_engin
 def requests(monkeypatch):
     """The requests that core sent to the app server."""
     requests = []
-    send_request = AppServerClient.send_request
+    send_request = AppServerClient.send_route_request
 
     async def send(self, request: dict) -> dict:
         requests.append(request)
         return await send_request(self, request)
 
-    monkeypatch.setattr(AppServerClient, "send_request", send)
+    monkeypatch.setattr(AppServerClient, "send_route_request", send)
     return requests
 
 
@@ -3117,7 +3119,7 @@ async def test_an_app_server_that_is_away_is_a_503_and_a_lost_answer_a_502(
 ):
     monkeypatch.setattr(
         app_server_client.AppServerClient,
-        "_request",
+        "_send",
         AsyncMock(side_effect=AppServerDownError("gone")),
     )
     lost = await client.post(ADD_POST, json={"title": "Lost"})
@@ -3127,7 +3129,7 @@ async def test_an_app_server_that_is_away_is_a_503_and_a_lost_answer_a_502(
         f"http://127.0.0.1:{get_free_port()}", release="r1", secret=SECRET
     )
     with pytest.raises(HTTPException) as refused:
-        await routes.send(away_app_server.send_request, get_app("bulletin"), {})
+        await routes.send_or_refuse(away_app_server.send_route_request, get_app("bulletin"), {})
 
     assert (lost.status_code, len(requests)) == (502, 1)
     assert "The change can be saved already" in lost.json()["detail"]
@@ -3193,9 +3195,9 @@ async def test_core_sends_what_its_last_answer_names(engine, ana, account_id):
         {"op": "call", "result": {"id": photo.id, "name": "a.png"}},
         {"op": "call", "result": None},
     ):
-        call = {"subject": None, "input": {}, "history": [answer]}
+        request = {"subject": None, "input": {}, "history": [answer]}
         async with get_session(engine) as session:
-            copies = await read_run_copies(session, run, call)
+            copies = await read_run_copies(session, run, request)
         found.append(
             (
                 {account["username"] for account in copies["accounts"]},
@@ -3644,13 +3646,13 @@ async def test_the_items_of_the_inbox_about_rows_are_those_of_web(
     client, app_server, apps_engine, inbox_rows, stop, monkeypatch, request
 ):
     asked = []
-    read_rows = AppServerClient.read_rows
+    read_rows = AppServerClient.read_run_rows
 
     async def count_calls(self, request):
         asked.append(request["app"])
         return await read_rows(self, request)
 
-    monkeypatch.setattr(AppServerClient, "read_rows", count_calls)
+    monkeypatch.setattr(AppServerClient, "read_run_rows", count_calls)
 
     seen = {}
     for username in ("op@example.com", "ana@example.com"):
@@ -3735,8 +3737,8 @@ async def test_core_shows_what_the_file_of_a_workflow_says(engine, client, hosts
     hosts.run_agent = answering({"text": "# Draft"}, agent="bulletin.draft")
     write, survey = get_workflow("bulletin.write"), get_workflow("survey-a-repo")
 
-    assert write.get_label() == write._app_server_file["label"]
-    assert survey.get_agent_slug() == survey._app_server_file["agent"] == "surveyor"
+    assert write.get_label() == write._file["label"]
+    assert survey.get_agent_slug() == survey._file["agent"] == "surveyor"
     assert list_answer_names("greet-new-person") == ["greeting"]
 
     run = await run_to_end(engine, "greet-new-person", person="Ada")
@@ -3865,15 +3867,15 @@ async def test_a_refused_person_gets_an_acknowledgement(client, counter, monkeyp
 async def test_a_delivery_whose_answer_got_lost_runs_its_handler_one_time(
     engine, client, counter, monkeypatch, list_actions
 ):
-    ask_webhook = AppServerClient.ask_webhook
+    send_webhook_request = AppServerClient.send_webhook_request
 
     async def lose_answer(self, request: dict) -> dict:
-        answer = await ask_webhook(self, request)
+        answer = await send_webhook_request(self, request)
         if request["asks"] == "handler":
             raise AppServerDownError("gone")
         return answer
 
-    monkeypatch.setattr(AppServerClient, "ask_webhook", lose_answer)
+    monkeypatch.setattr(AppServerClient, "send_webhook_request", lose_answer)
     key = str(uuid7())
     lost = await ping(client, counter, "start", delivery=key)
     assert (lost.status_code, len(list_actions())) == (502, 1)
@@ -3962,8 +3964,10 @@ async def list_asks(engine, counter) -> list[Run]:
 async def test_a_subscriber_takes_an_event_after_the_commit_when_its_filter_matches(
     engine, counter, monkeypatch
 ):
-    send = create_autospec(AppServerClient.send_event, side_effect=AppServerClient.send_event)
-    monkeypatch.setattr(AppServerClient, "send_event", send)
+    send = create_autospec(
+        AppServerClient.send_event_request, side_effect=AppServerClient.send_event_request
+    )
+    monkeypatch.setattr(AppServerClient, "send_event_request", send)
 
     with pytest.raises(RuntimeError):
         async with session_scope(engine):
@@ -4085,7 +4089,7 @@ async def test_an_event_arrives_when_the_app_server_is_up_again(
 async def test_a_stop_of_web_around_the_answer_gives_one_write_and_one_run(
     engine, counter, monkeypatch, list_actions, is_answered
 ):
-    send_event = AppServerClient.send_event
+    send_event = AppServerClient.send_event_request
     is_stopping = asyncio.Event()
 
     async def send_and_stop(self, request):
@@ -4096,7 +4100,7 @@ async def test_a_stop_of_web_around_the_answer_gives_one_write_and_one_run(
         is_stopping.set()
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(AppServerClient, "send_event", send_and_stop)
+    monkeypatch.setattr(AppServerClient, "send_event_request", send_and_stop)
     await publish_told(engine, counter, loud=True, what="start", amount=1)
     await asyncio.wait_for(is_stopping.wait(), 20)
 
@@ -4113,7 +4117,7 @@ async def test_a_stop_of_web_around_the_answer_gives_one_write_and_one_run(
 async def test_a_lost_answer_runs_the_subscriber_one_time(
     engine, counter, monkeypatch, list_actions
 ):
-    send_event = AppServerClient.send_event
+    send_event = AppServerClient.send_event_request
     requests = []
 
     async def lose_answer(self, request):
@@ -4123,7 +4127,7 @@ async def test_a_lost_answer_runs_the_subscriber_one_time(
             raise AppServerDownError("The connection ended.")
         return answer
 
-    monkeypatch.setattr(AppServerClient, "send_event", lose_answer)
+    monkeypatch.setattr(AppServerClient, "send_event_request", lose_answer)
 
     await publish_told(engine, counter, loud=True, what="start", amount=1)
     await wait_for_jobs()
@@ -4343,13 +4347,13 @@ async def test_a_late_event_cancels_only_a_run_from_before_it(
     engine, counter, monkeypatch, list_actions
 ):
     is_held = asyncio.Event()
-    send_event = AppServerClient.send_event
+    send_event = AppServerClient.send_event_request
 
     async def wait_and_send(self, request):
         await is_held.wait()
         return await send_event(self, request)
 
-    monkeypatch.setattr(AppServerClient, "send_event", wait_and_send)
+    monkeypatch.setattr(AppServerClient, "send_event_request", wait_and_send)
     await publish_told(engine, counter, what="cancel")
     late_id = await start(engine, "probe.ask", counter.subject)
     await park(engine, late_id, "password")
@@ -4523,7 +4527,7 @@ async def test_a_sign_in_that_its_person_takes_back_after_the_event_saves_nothin
     mailbox.mail["message_id"] = "mail-3"
     await ana.allow("inbox", "sort-app-server-mail")
     is_held = asyncio.Event()
-    monkeypatch.setattr(events, "_ask", hold_until(is_held, events._ask))
+    monkeypatch.setattr(events, "_send_to_owner", hold_until(is_held, events._send_to_owner))
     before = len(await list_runs(engine, "sort-app-server-mail"))
 
     await poll_gmail(engine)

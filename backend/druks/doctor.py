@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 
 from .accounts.models import Account
 from .app_server.exceptions import AppServerDownError
-from .app_server.install import declare_running_apps
+from .app_server.install.install import declare_app_server_apps
 from .apps.loader import load_installed_apps
 from .browser.sessions import BrowserSession
 from .chat.bridge import Bridge
@@ -674,7 +674,7 @@ async def check_apps(settings: Settings) -> list[CheckResult]:
     async with _check_engine(settings) as engine, session_scope(engine) as session:
         results: list[CheckResult] = []
         for app in iter_apps():
-            if app.settings_model or app._app_server_settings:
+            if app.settings_model or app._list_app_server_settings():
                 try:
                     overrides = await SettingsOverride.list_by_key(session)
                     fields = {
@@ -830,7 +830,7 @@ def main(*, sandbox: bool = False) -> int:
     app_server_results = []
     if settings.app_server_image:
         try:
-            declare_running_apps(settings)
+            declare_app_server_apps(settings)
         except AppServerDownError as error:
             app_server_results = [
                 CheckResult("app_server", ok=False, detail=f"does not answer: {error}")

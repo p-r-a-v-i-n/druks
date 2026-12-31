@@ -32,11 +32,11 @@ def get_url_signature(file_id: str, expires: int) -> str:
     return hmac.new(key, f"{file_id}:{expires}".encode(), hashlib.sha256).hexdigest()
 
 
-def _check_contents_are_here() -> None:
+def _check_file_contents_are_available() -> None:
     # The app server imports the workflows, which import this module.
-    from druks.app_server.replay import check_contents_are_here  # noqa: PLC0415
+    from druks.app_server.runs.replay import check_file_contents_are_available  # noqa: PLC0415
 
-    check_contents_are_here()
+    check_file_contents_are_available()
 
 
 class File:
@@ -77,7 +77,7 @@ class File:
 
     async def save(self, *, app: str, uploaded_by: str | None = None) -> None:
         """Store the content of a new file for the app and give the file its id."""
-        _check_contents_are_here()
+        _check_file_contents_are_available()
         file_id = uuid7_str()
         storage = get_file_storage()
         temporary_file = storage.new_temp(file_id)
@@ -150,7 +150,7 @@ class File:
         """A link that opens this file with no sign-in, for ``SIGNED_URL_LIFETIME``. A step
         gives it to a provider that reads the file from its address."""
         # The key of the app server is another one, so its signature would open nothing.
-        _check_contents_are_here()
+        _check_file_contents_are_available()
         base = get_settings().urls.webhook_base
 
         if not base:
@@ -163,7 +163,7 @@ class File:
         return f"{base}{path}?expires={expires}&signature={signature}"
 
     async def _open(self) -> BinaryIO:
-        _check_contents_are_here()
+        _check_file_contents_are_available()
         record = await db_session().get(FileRecord, self.id)
         if not record or record.deleted_at:
             raise FileUnavailableError(
@@ -202,7 +202,7 @@ class File:
         return remote
 
     async def delete(self) -> None:
-        _check_contents_are_here()
+        _check_file_contents_are_available()
         record = await db_session().get(FileRecord, self.id)
         if not record:
             raise FileUnavailableError(f"file {self.id} does not exist. Pass a file that exists.")

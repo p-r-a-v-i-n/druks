@@ -23,13 +23,13 @@ from druks.api.errors import add_error_handlers
 from druks.api.runs import router as runs_router
 from druks.api.subjects import router as subjects_router
 from druks.api.transcripts import router as transcripts_router
-from druks.app_server import install as apps_install
 from druks.app_server.actions import configure_apps_engine
 from druks.app_server.constants import RETRY_SOON, STARTING, UNKNOWN_API_PATH
-from druks.app_server.database import set_login_password, set_tables_password
 from druks.app_server.exceptions import AppServerDownError
-from druks.app_server.routes import join_openapi
-from druks.app_server.secrets import router as app_server_secrets_router
+from druks.app_server.install import install as apps_install
+from druks.app_server.install.database import set_app_server_password, set_tables_password
+from druks.app_server.install.secrets import router as app_server_secrets_router
+from druks.app_server.routes import add_openapi_documents
 from druks.apps.loader import load, load_installed_apps
 from druks.apps.routes import router as apps_router
 from druks.browser.recording_routes import router as browser_recordings_router
@@ -133,7 +133,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             await Agent.load_files(session)
         if settings.app_server_image:
             async with app.state.engine.begin() as connection:
-                await connection.run_sync(set_login_password, settings)
+                await connection.run_sync(set_app_server_password, settings)
                 await connection.run_sync(set_tables_password, settings)
             apps_engine = create_async_engine_from_url(
                 settings.apps_database_url.get_secret_value()
@@ -151,14 +151,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             changed = []
             # A web with an app server that it did not reach knows no workflow of a file. The
             # install after the start cancels the runs of the changed ones.
-            if not apps_install.is_starting() and await session.scalar(
+            if not apps_install.is_waiting_for_app_server() and await session.scalar(
                 text("SELECT to_regclass('dbos.workflow_status')")
             ):
                 changed = [run.id for run in await Run.list_changed(session)]
         for run_id in changed:
             await get_dbos_client().cancel_workflow_async(run_id)
         init_dbos()
-        if apps_install.is_starting():
+        if apps_install.is_waiting_for_app_server():
             # DBOS leaves a run where it is when it finds no workflow of its name. With
             # this, such a run waits for the app server that declares its workflow.
             async with session_scope(app.state.engine) as session:
@@ -275,10 +275,10 @@ load(app)
 if settings.app_server_image:
     # The documents of the app server join the one of web below the names that the tools get, so
     # the join is in place before ``create_mcp_app``, also when no app server is connected yet.
-    join_openapi(app, {})
+    add_openapi_documents(app, {})
     if _app_server := apps_install.read_app_server(settings):
         try:
-            _app_server_manifest = apps_install.read_manifest(settings, _app_server)
+            _app_server_manifest = apps_install.read_app_server_manifest(settings, _app_server)
         except AppServerDownError as error:
             # The check after the start connects an app server, and each run waits for it.
             logging.getLogger(__name__).warning(
@@ -320,7 +320,7 @@ app.router.routes.append(
     include_in_schema=False,
 )
 async def api_not_found(path: str) -> None:
-    if apps_install.is_starting():
+    if apps_install.is_waiting_for_app_server():
         # The path can be the route of an app that the app server declares in a moment.
         raise HTTPException(status_code=503, detail=STARTING, headers=RETRY_SOON)
     raise HTTPException(status_code=404, detail=f"Unknown API path: /api/{path}")

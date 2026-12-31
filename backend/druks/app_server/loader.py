@@ -18,36 +18,35 @@ from druks.manifests.actions import get_checked_inputs, get_start_operation
 from druks.manifests.exceptions import ManifestError
 from druks.manifests.pages import list_form_types
 from druks.manifests.spec import list_user_sign_ins
-from druks.manifests.steps import list_sign_in_events
 from druks.manifests.workflow_pages import list_text_outputs
 from druks.services.base import Connection, ScopedService
 from druks.settings import configure_settings, get_settings
 from druks.user_settings.schemas import SettingsFieldResponse
 from druks.workflows import Workflow
 
-from . import requests
+from . import api, deliveries, subscribers
 from .exceptions import AppRefusedError, FilesRefusedError
 
 logger = logging.getLogger(__name__)
 
 
-def load_files(files: dict[str, str], disabled_apps: list[str]) -> dict:
-    """Load every app of the installation but ``disabled_apps`` together with ``files``, the
+def load_files(file_texts: dict[str, str], disabled_apps: list[str]) -> dict:
+    """Load every app of the installation but ``disabled_apps`` together with ``file_texts``, the
     text of each manifest file by its name, and return the manifest of the app server. An app that
     fails is in the manifest with its error. ``FilesRefusedError`` when the files do not load.
     Python cannot unload a class, so a process calls this once."""
     # The app server has no druks.toml.
     tables = {name: {"enabled": False} for name in disabled_apps}
     configure_settings(get_settings().model_copy(update={"apps": tables}))
-    errors: dict[str, Exception] = {}
+    errors_by_app: dict[str, Exception] = {}
     with tempfile.TemporaryDirectory() as name:
         folder = Path(name)
-        for file_name, text in files.items():
+        for file_name, text in file_texts.items():
             (folder / file_name).write_text(text, encoding="utf-8")
         try:
-            load_installed_apps(folder=folder, errors=errors)
+            load_installed_apps(folder=folder, errors=errors_by_app)
             # This imports the package that an App file names in ``python``.
-            discover_apps(errors)
+            discover_apps(errors_by_app)
             # A model with a wrong relationship breaks the models of every app. SQLAlchemy
             # finds it here, and not in the first query of a run.
             configure_mappers()
@@ -57,23 +56,23 @@ def load_files(files: dict[str, str], disabled_apps: list[str]) -> dict:
         except Exception as error:
             logger.exception("The app server cannot load the files.")
             raise FilesRefusedError([describe_error(error)]) from error
-    return get_manifest(errors)
+    return make_manifest(errors_by_app)
 
 
 def describe_error(error: Exception) -> str:
     return f"{type(error).__name__}: {error}"
 
 
-def get_manifest(errors: dict[str, Exception]) -> dict:
+def make_manifest(errors_by_app: dict[str, Exception]) -> dict:
     """What the app server serves: each app with its workflows, and the workflows of the Workflow
-    files, which belong to no app. ``errors`` holds the error of each app that failed. An
+    files, which belong to no app. ``errors_by_app`` holds the error of each app that failed. An
     app that ships with Druks runs in web, so it is here only when it failed."""
     apps = {}
     for app in registry.iter_apps():
-        if app.name in errors or app.package.startswith("druks."):
+        if app.name in errors_by_app or app.package.startswith("druks."):
             continue
-        with collect_error(app.name, errors):
-            check_app(app)
+        with collect_error(app.name, errors_by_app):
+            check_app_is_supported(app)
             apps[app.name] = {
                 "name": app.name,
                 "package": app.package,
@@ -82,17 +81,17 @@ def get_manifest(errors: dict[str, Exception]) -> dict:
                 "icon": app.icon,
                 "description": app.description,
                 "has_app_file": app.has_app_file,
-                "version": get_version(app),
+                "version": get_app_version(app),
                 "status": "loaded",
                 "workflows": [describe_workflow(workflow) for workflow in app.workflows.all()],
                 "instructions": describe_instructions(app.instructions),
                 "services": describe_services(app),
-                "routes": requests.describe_routes(app),
-                "openapi": requests.describe_openapi(app),
+                "routes": api.describe_routes(app),
+                "openapi": api.describe_openapi(app),
                 "settings": describe_settings(app.settings_model or AppSettings),
-                "webhooks": requests.describe_webhooks(app),
-                "subscriptions": requests.describe_subscriptions(app),
-                "sign_in_events": sorted(list_sign_in_events(app)),
+                "webhooks": deliveries.describe_webhooks(app),
+                "subscriptions": subscribers.describe_subscriptions(app),
+                "sign_in_events": sorted(app.list_sign_in_events()),
                 "subject_types": app.subject_types(),
                 "navigation": [page.name for page in app.navigation_pages()],
                 "pages": describe_pages(app),
@@ -100,7 +99,7 @@ def get_manifest(errors: dict[str, Exception]) -> dict:
                 # What core sends with a page of an App file depends on them.
                 "form_types": sorted(list_form_types(app.manifest)) if app.manifest else [],
             }
-    for name, error in errors.items():
+    for name, error in errors_by_app.items():
         logger.error("The app %s does not load in the app server.", name, exc_info=error)
         apps[name] = {
             "name": name,
@@ -115,22 +114,22 @@ def get_manifest(errors: dict[str, Exception]) -> dict:
             describe_workflow(workflow)
             | {
                 "services": describe_services(workflow),
-                "subscriptions": requests.describe_subscriptions(workflow),
-                "sign_in_events": sorted(list_sign_in_events(workflow)),
+                "subscriptions": subscribers.describe_subscriptions(workflow),
+                "sign_in_events": sorted(workflow.list_sign_in_events()),
             }
             for workflow in registry.workflow_registry.all()
             # The workflow of a Watcher file has no manifest.
             if workflow.manifest
         ],
         # The starts of the Workflow files.
-        "routes": requests.describe_routes(None),
-        "openapi": requests.describe_openapi(None),
+        "routes": api.describe_routes(None),
+        "openapi": api.describe_openapi(None),
         # Those of the Workflow files and of the Step files.
         "instructions": describe_instructions(registry.instruction_registry),
     }
 
 
-def get_version(app: type[App]) -> str | None:
+def get_app_version(app: type[App]) -> str | None:
     """The version that an App file gives, or else that of the installed package."""
     if app.has_app_file:
         return app.manifest.version
@@ -213,13 +212,13 @@ def describe_workflow(workflow: type[Workflow]) -> dict:
     }
 
 
-def describe_settings(model: type[BaseModel]) -> list[dict]:
-    """The fields of the settings ``model``. Core puts the saved value in each one."""
+def describe_settings(settings_model: type[BaseModel]) -> list[dict]:
+    """The fields of ``settings_model``. Core puts the saved value in each one."""
     return [
         SettingsFieldResponse.from_field(
             name, field, value=field.default, overridden=False, managed=False
         ).model_dump(mode="json")
-        for name, field in model.model_fields.items()
+        for name, field in settings_model.model_fields.items()
     ]
 
 
@@ -260,7 +259,7 @@ def describe_services(owner: type[App] | type[Workflow]) -> list[dict]:
     ]
 
 
-def check_app(app: type[App]) -> None:
+def check_app_is_supported(app: type[App]) -> None:
     """Raise ``AppRefusedError`` for a part of ``app`` that the app server cannot run."""
     # A task registers with DBOS when Python defines it, also in a process with no DBOS.
     for name in _get_or_create_dbos_registry().workflow_info_map:
@@ -270,7 +269,7 @@ def check_app(app: type[App]) -> None:
                 f"The app {app.name} has the @task {task}, and the app server runs no task. "
                 "Make it a Workflow."
             )
-    check_settings(app.settings_model or AppSettings, f"the app {app.name}")
+    check_settings_have_no_secret(app.settings_model or AppSettings, f"the app {app.name}")
     for workflow in app.workflows.all():
         # Druks writes the steps of a workflow of a file.
         if not workflow.manifest:
@@ -280,17 +279,18 @@ def check_app(app: type[App]) -> None:
                     "runs no dispatch() of the app server. Make it a workflow of an App file with "
                     "a record and onSchedule."
                 )
-            check_settings(workflow.Settings, f"the workflow {workflow.kind}")
+            check_settings_have_no_secret(workflow.Settings, f"the workflow {workflow.kind}")
             check_return_types(workflow)
 
 
-def check_settings(model: type[BaseModel], owner: str) -> None:
-    """Raise ``AppRefusedError`` for a secret in the settings ``model`` of ``owner``."""
-    for name, field in model.model_fields.items():
+def check_settings_have_no_secret(settings_model: type[BaseModel], owner_label: str) -> None:
+    """Raise ``AppRefusedError`` for a secret in ``settings_model``, the settings of
+    ``owner_label``."""
+    for name, field in settings_model.model_fields.items():
         if field_kind(field) == "secret":
             raise AppRefusedError(
-                f"The setting {name} of {owner} is a secret, and the app server gets no secret. "
-                "Remove it from Settings. A Service file can hold the key of a service."
+                f"The setting {name} of {owner_label} is a secret, and the app server gets "
+                "no secret. Remove it from Settings. A Service file can hold the key of a service."
             )
 
 

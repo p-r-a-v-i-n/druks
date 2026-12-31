@@ -5,8 +5,8 @@ import time
 
 import httpx
 
-from . import constants
-from .exceptions import SecretsRefusedError
+from druks.app_server import constants
+from druks.app_server.exceptions import SecretsRefusedError
 
 # drukbox waits 60 seconds for a new app server, and then says only that the app server is not
 # ready. An app server that stops first gives its reason.

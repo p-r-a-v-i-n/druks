@@ -1,4 +1,5 @@
-"""What core asked the app server for: the next step of a run, or a route of an app."""
+"""What core asked the app server for: the next step of a run, or one of its
+other requests, such as a route of an app."""
 
 from contextvars import ContextVar
 
@@ -7,6 +8,7 @@ from pydantic_core import to_jsonable_python
 from sqlalchemy.ext.asyncio import AsyncSession
 from uuid_utils.compat import uuid7
 
+from druks.durable.engine import step_session
 from druks.durable.exceptions import WorkflowError
 
 from . import schemas
@@ -36,17 +38,17 @@ class AppServerCall:
         # The public agents, for an app with a field of the type ``agent``.
         self.agents = agents
 
-    def get_app(self) -> str | None:
+    def get_app_name(self) -> str | None:
         """The name of the app that core called. None for a Workflow file."""
         raise NotImplementedError
 
-    def get_overrides(self, app: str) -> dict:
-        """The settings of ``app`` that an operator changed, by name."""
-        if app == self.get_app():
+    def get_overrides(self, app_name: str) -> dict:
+        """The settings of ``app_name`` that an operator changed, by name."""
+        if app_name == self.get_app_name():
             return self.overrides
         raise NotInAppServerError(
-            f"The settings of the app {app} are not available here: the app server has only those "
-            "of the app that Druks called."
+            f"The settings of the app {app_name} are not available here: the app server has "
+            "only those of the app that Druks called."
         )
 
     async def save_action(
@@ -63,7 +65,7 @@ class AppServerCall:
         session.add(
             Action(
                 call_id=self.id,
-                app=self.get_app(),
+                app=self.get_app_name(),
                 account_id=self.account_id,
                 delivery=self.delivery,
                 event=self.event,
@@ -74,9 +76,15 @@ class AppServerCall:
         )
         await session.flush()
 
+    async def list_actions(self) -> list[dict]:
+        """The actions of this call that core did not do yet."""
+        async with step_session() as session:
+            return [action.dump() for action in await Action.list_for_call(session, self.id)]
+
 
 class RouteCall(AppServerCall):
-    """The request of a person or an agent for one route."""
+    """A call of core that is not a step of a run: for a route, a page, a board, a webhook, an
+    event or the settings."""
 
     def __init__(
         self, request: schemas.RouteRequest | schemas.EventRequest | schemas.SettingsRequest
@@ -99,10 +107,10 @@ class RouteCall(AppServerCall):
     def __str__(self) -> str:
         return f"{self.request.method} {self.request.path}"
 
-    def get_app(self) -> str | None:
+    def get_app_name(self) -> str | None:
         return self.request.app
 
-    async def start(self, session: AsyncSession, kind: str, **fields: object) -> str:
+    async def save_start(self, session: AsyncSession, kind: str, **fields: object) -> str:
         """Save the start of a run of ``kind``, and return the id that the run gets."""
         if self.request.refuses_starts:
             self.unconfirmed_start = kind
@@ -165,7 +173,7 @@ class SettingsCall(RouteCall):
         return f"settings of {self.request.app}"
 
 
-# The request that the running route answers. It is None in web and in a step.
+# The call that the app server answers now. It is None in web and in a step.
 current_route_call: ContextVar[RouteCall | None] = ContextVar("current_route_call", default=None)
 
 

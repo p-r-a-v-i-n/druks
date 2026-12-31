@@ -28,7 +28,7 @@ from druks.workflows import _IO_RETRIES, Cause, current_cause
 from .constants import ACTION_FAILED_REASON, ACTION_WORKFLOW, GIVE_UP_AFTER
 from .errors import dump_error
 from .models import Action, Receipt
-from .steps import check_start_input, find_workflow
+from .runs.steps import check_start_input, find_workflow
 
 logger = logging.getLogger(__name__)
 
@@ -64,17 +64,17 @@ def configure_apps_engine(engine: AsyncEngine | None) -> None:
 
 
 async def do_actions(actions: list[dict]) -> list[dict]:
-    """Do ``actions`` for a run or a request, one after another, and give what ``run_action``
-    gives for each one."""
+    """Do ``actions`` for a run or a request, one after another, and give what
+    ``run_action_workflow`` gives for each one."""
     results = []
     for action in actions:
         with SetWorkflowID(_get_workflow_id(action)):
-            handle = await DBOS.start_workflow_async(run_action, action)
+            handle = await DBOS.start_workflow_async(run_action_workflow, action)
         results.append(await handle.get_result())
     return results
 
 
-async def enqueue_remaining(session: AsyncSession) -> None:
+async def enqueue_remaining_actions(session: AsyncSession) -> None:
     """Enqueue the actions that nobody did. One that runs already does not run again,
     because its workflow has the same id."""
     if not _engine:
@@ -97,15 +97,15 @@ async def delete_expired_receipts() -> None:
 
 
 @DBOS.workflow(name=ACTION_WORKFLOW)
-async def run_action(action: dict) -> dict:
+async def run_action_workflow(action: dict) -> dict:
     """Do ``action`` and delete its row. Give the ``run_id`` of a start, or the ``refusal`` as
     ``dump_error`` saves it. DBOS runs one id once, and after a restart of web it goes on after
     the last step that ended."""
     # The install imports the apps, which import this module.
-    from .install import wait_until_connected  # noqa: PLC0415
+    from .install.install import wait_for_app_server  # noqa: PLC0415
 
     # Without the apps of the app server, web finds no workflow and no subscriber of them.
-    await wait_until_connected()
+    await wait_for_app_server()
     context.current_account_id.set(action["account_id"])
     # A run that a subscriber starts belongs to the person of the delivery too.
     delivery = action["delivery"]
@@ -126,12 +126,12 @@ async def run_action(action: dict) -> dict:
         raise
     except dbos_error.DBOSMaxStepRetriesExceeded as error:
         # The last failure says why the action stops.
-        await _save_failure(action, str(error.errors[-1]))
+        await _retry_later_or_give_up(action, str(error.errors[-1]))
         return result
     except Exception as error:  # noqa: BLE001 — the next try can repair each other error
-        await _save_failure(action, str(error))
+        await _retry_later_or_give_up(action, str(error))
         return result
-    await _delete(action)
+    await _delete_action(action)
     return result
 
 
@@ -153,7 +153,7 @@ async def _do_action(action: dict) -> str | None:
             if caller["conversation_id"]:
                 await DBOS.run_step_async(
                     StepOptions(name="check_chat", **_RETRIES),
-                    _check_chat,
+                    _check_chat_is_active,
                     caller["conversation_id"],
                 )
             await check_start_input(workflow, fields["input"])
@@ -229,7 +229,7 @@ async def _do_action(action: dict) -> str | None:
             )
 
 
-async def _check_chat(conversation_id: str) -> None:
+async def _check_chat_is_active(conversation_id: str) -> None:
     """Refuse a start from a chat whose agent was deleted. It is a checkpoint, so a delete
     after the start does not refuse the replay."""
     async with step_session() as session:
@@ -270,7 +270,7 @@ async def _announce(
     await DBOS.run_step_async(StepOptions(name="announce:propagate", **_RETRIES), notify)
 
 
-async def _save_failure(action: dict, reason: str) -> None:
+async def _retry_later_or_give_up(action: dict, reason: str) -> None:
     """Keep the row for the next try. After a day, delete it and tell its account."""
     logger.warning("Druks could not %s: %s", describe_action(action), reason)
 
@@ -288,7 +288,7 @@ async def _save_failure(action: dict, reason: str) -> None:
             reason=ACTION_FAILED_REASON,
             body=f"Druks tried for a day and could not {describe_action(action)}: {reason}",
         )
-        await _delete(action)
+        await _delete_action(action)
         logger.error(
             "Druks gave up after a day: it could not %s: %s", describe_action(action), reason
         )
@@ -305,7 +305,7 @@ async def notify_failure(account_id: str | None, *, reason: str, body: str) -> N
     await DBOS.run_step_async(StepOptions(name="notify", **_RETRIES), notify)
 
 
-async def _delete(action: dict) -> None:
+async def _delete_action(action: dict) -> None:
     async def delete_row() -> None:
         async with get_session(_engine) as session, session.begin():
             await session.execute(delete(Action).where(Action.id == action["id"]))

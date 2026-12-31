@@ -75,13 +75,11 @@ def declare_body(manifest: spec.Watcher, service: type[Service]) -> dict[str, Ca
 
         name = manifest.emits.name
         takers = {
-            app.name
-            for app in registry.app_registry.all()
-            if name in steps.list_sign_in_events(app)
+            app.name for app in registry.app_registry.all() if name in app.list_sign_in_events()
         } | {
             workflow.kind
             for workflow in registry.workflow_registry.all()
-            if name in steps.list_sign_in_events(workflow)
+            if name in workflow.list_sign_in_events()
         }
         starts = []
         for row in rows:
@@ -298,7 +296,7 @@ async def poll_in_app_server(
     answers = []
     while True:
         try:
-            answer = await app_server.poll(manifest.name, position, answers)
+            answer = await app_server.send_poll_request(manifest.name, position, answers)
         except AppServerDownError as error:
             raise AppServerDownError(
                 f"{failure} did not run: the app server does not answer: {error}"

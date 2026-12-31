@@ -265,7 +265,7 @@ def main() -> None:
     if args.command == "check" and args.artifact == "manifest":
         from pathlib import Path
 
-        from .app_server.packages import list_folders, read_record
+        from .app_server.install.packages import list_package_folders, read_package_record
         from .apps import loader
         from .manifests.check import check_manifests
         from .manifests.exceptions import ManifestError
@@ -298,7 +298,9 @@ def main() -> None:
                 paths,
                 installation=installation,
                 lint=not args.no_lint,
-                package_folders=list_folders(installation.parent, read_record(installation.parent))
+                package_folders=list_package_folders(
+                    installation.parent, read_package_record(installation.parent)
+                )
                 if installation
                 else (),
             )
@@ -336,7 +338,7 @@ def main() -> None:
 
     values = {}
     if args.command == "apps" and (token := os.environ.get("DRUKS_APP_SERVER_TOKEN")):
-        from .app_server.startup import fetch_secrets
+        from .app_server.install.startup import fetch_secrets
 
         try:
             values = asyncio.run(fetch_secrets(token))
@@ -350,7 +352,7 @@ def main() -> None:
     if args.command == "apps" and args.action == "install":
         import httpx
 
-        from .app_server.secrets import get_install_token
+        from .app_server.install.secrets import get_install_token
 
         # The install changes the running web, so web runs it. The command is on the
         # machine of web, or in its container.
@@ -394,13 +396,13 @@ def main() -> None:
             )
         import uvicorn
 
-        from .app_server.replay import name_call
-        from .app_server.server import create_app
+        from .app_server.app import create_server
+        from .app_server.runs.replay import add_call_to_log_line
 
         for handler in logging.getLogger().handlers:
-            handler.addFilter(name_call)
+            handler.addFilter(add_call_to_log_line)
         # setup_logging() configured the log, so uvicorn configures none.
-        uvicorn.run(create_app(args.release), host=args.host, port=args.port, log_config=None)
+        uvicorn.run(create_server(args.release), host=args.host, port=args.port, log_config=None)
         return
 
     from .apps.loader import load_installed_apps
@@ -448,10 +450,10 @@ def main() -> None:
 
         if has_app_server:
             from .app_server.exceptions import AppServerDownError
-            from .app_server.install import declare_running_apps
+            from .app_server.install.install import declare_app_server_apps
 
             try:
-                declare_running_apps(settings)
+                declare_app_server_apps(settings)
             except AppServerDownError as error:
                 print(
                     f"druks sandboxes: the app server does not answer: {error}. For the "

@@ -74,7 +74,7 @@ from druks.accounts.models import Account
 from druks.agents.constants import AGENT_EVENT
 from druks.agents.models import Agent
 from druks.app_server.errors import dump_error
-from druks.app_server.replay import current_replay
+from druks.app_server.runs.replay import current_replay
 from druks.app_server.schemas import SavedFile
 from druks.apps import App
 from druks.chat.service import start_workflow_conversation
@@ -1500,7 +1500,7 @@ def declare_step(
         else:
 
             async def describe() -> dict:
-                question = replay.call.question
+                question = replay.request.question
                 if not question:
                     return work
                 # The box of the script still runs, and core stores each new file from it.
@@ -1943,10 +1943,10 @@ async def read_run_times(session: AsyncSession, run: Workflow) -> dict[str, str 
     which has no table of the runs, core sends them with the call."""
     since = None
     if replay := current_replay.get():
-        zone = replay.call.timezone
-        started_at = replay.call.started_at
+        zone = replay.request.timezone
+        started_at = replay.request.started_at
         if run.manifest.record:
-            since = replay.call.since
+            since = replay.request.since
     else:
         zone = ZoneInfo(run.account.local_timezone)
         stored_run = await session.get(Run, run.workflow_id)
@@ -2827,7 +2827,7 @@ async def start_from_trigger(listed: list[dict], trigger: str) -> list[dict]:
         for entry in refused:
             line = f"{entry['label']}: {entry['reason']}"
             workflow = registry.get_workflow(entry["workflow"])
-            if workflow._app_server_row:
+            if workflow._has_rows_in_app_server():
                 # The row is in the apps database, and the start holds its key.
                 topic, facts = "workflow.not_started", {"summary": line}
                 subject = {"type": workflow._get_row_type(), "id": entry["row"]}
@@ -3012,24 +3012,6 @@ def list_file_events(owner: type[App] | type[Workflow]) -> set[str]:
     named = [workflow.runs.on_event for workflow in owner.manifest.workflows]
     named += [record.saves.on_event for record in owner.manifest.records if record.saves]
     return set().union(*named)
-
-
-def list_sign_in_events(owner: type[App] | type[Workflow]) -> set[str]:
-    """The events for which a watcher polls a sign-in that lists ``owner``, an app or the
-    workflow of a Workflow file: those that a record of the app saves, and those that start
-    a workflow on a sign-in."""
-    if not owner.manifest:
-        # The file of an owner in the app server is only there. For Python code, this is empty.
-        return set(owner._app_server_sign_in_events)
-    if owner.manifest.kind == "Workflow":
-        return set(owner.manifest.runs.on_event) if owner.subject is Connection else set()
-    taken = [
-        workflow.manifest.runs.on_event
-        for workflow in owner.workflows.all()
-        if workflow.manifest and workflow.subject is Connection
-    ]
-    taken += [record.saves.on_event for record in owner.manifest.records if record.saves]
-    return set().union(*taken)
 
 
 async def read_sign_in(id: str, apps: list[type[App]]) -> EventSignIn | None:
@@ -3648,10 +3630,10 @@ async def run_timer(kind: str, row_id: int, time: str, account_id: str | None) -
     again. A workflow that the files no longer hold, or that no longer runs on a ``time``
     field, starts nothing, and the timer finishes."""
     # The install imports the workflows, which import this module.
-    from druks.app_server.install import wait_until_connected  # noqa: PLC0415
+    from druks.app_server.install.install import wait_for_app_server  # noqa: PLC0415
 
     if not registry.get_workflow(kind):
-        await wait_until_connected()
+        await wait_for_app_server()
     workflow = registry.get_workflow(kind)
     if workflow and hasattr(workflow, "schedule.time"):
         # A timer has no run, so the step runs on a bare instance, which holds nothing.

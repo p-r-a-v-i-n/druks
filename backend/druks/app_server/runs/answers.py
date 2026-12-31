@@ -17,22 +17,22 @@ def get_retry_position(answers: list[dict | None], failed_operations: set[int]) 
         return last["position"]
     if last["op"] not in _OPS_OF_THE_APP_SERVER:
         # The run stopped while core did this operation.
-        return _find_start(answers, len(answers) - 1)
+        return _find_retry_start(answers, len(answers) - 1)
     finished = {}
     failed = {}
     for position, answer in enumerate(answers):
         if answer["op"] == "error" or position in failed_operations:
-            failed[position] = _get_identity(answer)
+            failed[position] = _get_operation_identity(answer)
         elif "name" in answer:
-            finished[_get_identity(answer)] = position
+            finished[_get_operation_identity(answer)] = position
     unrepaired = [
         position for position, identity in failed.items() if finished.get(identity, -1) < position
     ]
     steps = [position for (op, _), position in finished.items() if op in ("step", "instruction")]
-    return _find_start(answers, max(unrepaired or steps, default=0))
+    return _find_retry_start(answers, max(unrepaired or steps, default=0))
 
 
-def _find_start(answers: list[dict], position: int) -> int:
+def _find_retry_start(answers: list[dict], position: int) -> int:
     """Where a retry of the operation at ``position`` starts. For the script and the call of
     a step of a file, and for the pin of a repository, that is the read before it, so a person
     can correct a field first. For a write, it is the check of its users and files in core, so
@@ -51,7 +51,7 @@ def _find_start(answers: list[dict], position: int) -> int:
     )
 
 
-def _get_identity(answer: dict) -> tuple[str, str]:
+def _get_operation_identity(answer: dict) -> tuple[str, str]:
     """What a later try of the same operation has too."""
     # The end of the body has no name, and can bring an action that core refuses.
     return "step" if answer["op"] == "error" else answer["op"], answer.get("name", "")

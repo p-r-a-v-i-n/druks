@@ -12,11 +12,11 @@ class AnyInput(BaseModel, extra="allow"):
     """The input of a workflow whose own input class is in the app server."""
 
 
-class RunReference(BaseModel):
+class WorkflowReference(BaseModel):
     kind: str
 
 
-class PackagesCall(BaseModel):
+class PackagesRequest(BaseModel):
     """The Python packages of the installation, for a new app server."""
 
     # The tar of a repository, or nothing.
@@ -25,7 +25,7 @@ class PackagesCall(BaseModel):
     is_resolved: bool
 
 
-class AppReference(BaseModel):
+class AppRequest(BaseModel):
     app: str
     release: str
 
@@ -97,7 +97,7 @@ class Copies(BaseModel):
     agents: list[AgentCopy] = []
 
 
-class Question(BaseModel):
+class OperationQuestion(BaseModel):
     """What core asks the app server while it runs an instruction or a script for the body: the
     text of the ``prompt``, or what the ``output`` of the agent or of the script means."""
 
@@ -116,10 +116,10 @@ class Question(BaseModel):
     files: dict[str, SavedFile] | None = None
 
 
-class StepCall(BaseModel):
+class StepRequest(BaseModel):
     """What core sends for the next operation of a run."""
 
-    run: RunReference
+    run: WorkflowReference
     # The type and the id of the subject. None for a run about nothing.
     subject: dict | None = None
     account_id: str
@@ -141,7 +141,7 @@ class StepCall(BaseModel):
     # The answers of the app server so far, in order. A failed step has its last ``error``.
     history: list[dict] = []
     # The body then answers it at the operation after the history, and does nothing new.
-    question: Question | None = None
+    question: OperationQuestion | None = None
 
 
 class Timer(BaseModel):
@@ -153,14 +153,14 @@ class Timer(BaseModel):
     account_id: str | None
 
 
-class StartsRequest(RunReference):
+class StartsRequest(WorkflowReference):
     """What core sends when the ``timer`` of a row goes off, or with no timer at each tick
     of the cron of the workflow."""
 
     timer: Timer | None
 
 
-class ApprovalRequest(RunReference):
+class ApprovalRequest(WorkflowReference):
     """What core sends when a person approves: the row, the approval field ``approves``, and
     the values of it that the question showed."""
 
@@ -340,7 +340,7 @@ class SummariesRequest(RouteRequest):
     subject_id: str | None
 
 
-class RowsRequest(AppReference):
+class RowsRequest(AppRequest):
     """What core sends for the rows that items of the Inbox are about: the type and the id of
     each one."""
 
@@ -349,7 +349,7 @@ class RowsRequest(AppReference):
     rows: list[tuple[str, str]]
 
 
-class CountsRequest(AppReference):
+class CountsRequest(AppRequest):
     """What core sends for the numbers beside the pages of an App file."""
 
     account_id: str

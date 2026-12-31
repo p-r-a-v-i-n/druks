@@ -29,7 +29,7 @@ def sign(secret: bytes, method: str, path: str, body: bytes) -> str:
     return f"t={signed_at},s={_get_digest(secret, signed_at, method, path, body)}"
 
 
-def is_signed(signature: str, secret: bytes, method: str, path: str, body: bytes) -> bool:
+def is_valid_signature(signature: str, secret: bytes, method: str, path: str, body: bytes) -> bool:
     """Whether ``signature`` is the signature of this message, from the last five minutes."""
     fields = dict(field.partition("=")[::2] for field in signature.split(","))
     signed_at = fields.get("t", "")
@@ -68,7 +68,7 @@ class SignatureMiddleware:
             refusal = JSONResponse({"detail": "The request has no signature."}, 401)
         elif headers.get(PROTOCOL_HEADER) != PROTOCOL:
             refusal = JSONResponse({"detail": f"The app server speaks protocol {PROTOCOL}."}, 400)
-        elif not is_signed(signature, self.secret, method, path, body):
+        elif not is_valid_signature(signature, self.secret, method, path, body):
             refusal = JSONResponse({"detail": "The signature is wrong or too old."}, 401)
         if refusal:
             refusal.headers[PROTOCOL_HEADER] = PROTOCOL

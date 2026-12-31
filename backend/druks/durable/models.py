@@ -31,7 +31,7 @@ from sqlalchemy.orm import (
 )
 
 from druks.accounts.models import Account
-from druks.app_server.answers import get_retry_position
+from druks.app_server.runs.answers import get_retry_position
 from druks.chat.constants import POST_CANCEL_WORKFLOW
 from druks.core.models import Uuid7Pk
 from druks.database import get_session
@@ -804,9 +804,9 @@ class Run(Base):
         Cancelled work is not open: the person who cancelled it does not want it back in
         the list."""
         # The app server imports the workflows, which import this module.
-        from druks.app_server.replay import check_runs_are_here  # noqa: PLC0415
+        from druks.app_server.runs.replay import check_runs_are_available  # noqa: PLC0415
 
-        check_runs_are_here()
+        check_runs_are_available()
         status_runs = cls.get_status_runs(workflows, None)
         return (
             select(status_runs.c.subject_id)

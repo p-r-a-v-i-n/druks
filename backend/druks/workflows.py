@@ -58,8 +58,8 @@ from druks.accounts.models import Account
 from druks.agents.models import Agent
 from druks.app_server.calls import current_route_call
 from druks.app_server.errors import dump_error
-from druks.app_server.replay import Replay, current_replay, get_app_server_call
-from druks.app_server.schemas import Question, SavedFile
+from druks.app_server.runs.replay import Replay, current_replay, get_app_server_call
+from druks.app_server.schemas import OperationQuestion, SavedFile
 from druks.apps.installed import resolve_app
 from druks.apps.settings import (
     coerce_setting_value,
@@ -560,7 +560,7 @@ class Gate(BaseModel):
         name = f"{cls.name}._on_wait"
         if replay:
             # An app can leave out the return type of its own on_wait.
-            await replay.step(name, method=Gate.on_wait, run=_on_wait, retries=0)
+            await replay.run_step(name, method=Gate.on_wait, call_method=_on_wait, retries=0)
         else:
             await DBOS.run_step_async(StepOptions(name=name), _on_wait)
         return await cls._ask(workflow, input_request, ttl_seconds=ttl_seconds)
@@ -579,7 +579,9 @@ class Gate(BaseModel):
                 ttl_seconds=ttl_seconds,
                 tells_on_wait=cls._tells_on_wait(),
             )
-            reply = replay.read_saved(replay.position - 1, lambda: cls.model_validate(payload))
+            reply = replay.read_saved_result(
+                replay.position - 1, lambda: cls.model_validate(payload)
+            )
         else:
             reply = await _park(
                 workflow,
@@ -1492,20 +1494,6 @@ class Workflow:
     # whose steps run in the app server. Core checks the users and the files at a start, and
     # sends the app server a copy of each row that an input names.
     _checked_inputs: ClassVar[dict[str, str]] = {}
-    # What core knows of the ``subject`` of a workflow of the app server, whose class is only in
-    # the app server: its ``type``, its ``label``, and whether it ``has_owner``, the only
-    # account that sees it.
-    _app_server_row: ClassVar[dict | None] = None
-    # What core shows of the file of a workflow of the app server, which is only in the app
-    # server: its ``label``, its ``description``, the slug of its saved ``agent``, its
-    # ``steps``, and its ``text_outputs``. None for a workflow of Python code.
-    _app_server_file: ClassVar[dict | None] = None
-    # For the workflow of a Workflow file in the app server: the events for which a watcher polls
-    # a sign-in that lists the file.
-    _app_server_sign_in_events: ClassVar[Sequence[str]] = ()
-    # The fields of the ``Settings`` of a workflow in the app server, as the Settings page shows
-    # them.
-    _app_server_settings: ClassVar[Sequence[dict]] = ()
     # The names of the text answers of the steps of a workflow of a file.
     text_answers: ClassVar[list[str]] = []
 
@@ -2068,12 +2056,12 @@ class Workflow:
         """The workflow's ``Settings``, resolved through the override store. It is the read
         counterpart of ``override_setting``, as ``App.settings()`` is for an app."""
         if replay := current_replay.get():
-            if replay.call.run.kind != cls.kind:
+            if replay.request.run.kind != cls.kind:
                 raise WorkflowError(
                     f"The settings of {cls.kind} are not available here: the app server has only "
-                    f"those of {replay.call.run.kind}, the workflow of this run."
+                    f"those of {replay.request.run.kind}, the workflow of this run."
                 )
-            return cls._fill_settings(replay.call.settings)
+            return cls._fill_settings(replay.request.settings)
         return cls._fill_settings(
             await SettingsOverride.get_workflow_overrides(db_session(), cls.kind)
         )
@@ -2087,7 +2075,17 @@ class Workflow:
         return cls.Settings.model_validate(values)
 
     @classmethod
-    def _check_setting(cls, overrides: dict, field: str, value: object) -> object:
+    def _list_setting_names(cls) -> list[str]:
+        return list(cls.Settings.model_fields)
+
+    @classmethod
+    def _list_app_server_settings(cls) -> Sequence[dict]:
+        """The fields of the settings whose class is only in the app server, as
+        ``SettingsFieldResponse`` has them. Empty for a workflow that runs in web."""
+        return ()
+
+    @classmethod
+    async def _check_setting(cls, overrides: dict, field: str, value: object) -> object:
         """``value`` in the type of ``field``. Raises ``ValueError`` when ``Settings`` does not
         take it beside ``overrides``, the values that an operator saved before."""
         value = coerce_setting_value(cls.Settings, field=field, value=value)
@@ -2105,9 +2103,7 @@ class Workflow:
         """Save an operator's override of one setting. ``None`` removes the override. The
         declared default then applies. Raises ``ValueError``, which the API answers with
         422. Druks checks the two schedule settings here and not against ``Settings``,
-        because they are beside ``every``. The app server checks a setting of its workflow."""
-        # Empty for a workflow that runs in web.
-        in_app_server = [described["name"] for described in cls._app_server_settings]
+        because they are beside ``every``."""
         if cls.every and field in ("schedule", "schedule_enabled"):
             # ast-grep-ignore: rule-2 -- None removes the override; an empty cron is invalid.
             if field == "schedule" and value is not None and not croniter.is_valid(str(value)):
@@ -2120,17 +2116,14 @@ class Workflow:
                 raise ValueError(
                     f"schedule_enabled must be a bool, not {value!r}. Send true or false."
                 )
-        elif field not in (in_app_server or cls.Settings.model_fields):
+        elif field not in cls._list_setting_names():
             raise ValueError(
                 f"{cls.kind} has no setting {field!r}. Set a field that its Settings declares."
             )
         # ast-grep-ignore: rule-2 -- None removes an override; false or empty values can set it.
         elif value is not None:
             overrides = await SettingsOverride.get_workflow_overrides(db_session(), cls.kind)
-            if in_app_server:
-                value = await cls.app_server.check_setting(cls.kind, overrides, field, value)
-            else:
-                value = cls._check_setting(overrides, field, value)
+            value = await cls._check_setting(overrides, field, value)
         await SettingsOverride.set_workflow_setting(
             db_session(), kind=cls.kind, field=field, value=value
         )
@@ -2139,8 +2132,6 @@ class Workflow:
     def _has_owned_rows(cls) -> bool:
         """Whether each row that the workflow works on belongs to one account, and only that
         account sees the runs on it."""
-        if cls._app_server_row:
-            return cls._app_server_row["has_owner"]
         # A SQL expression has no truth value.
         # ast-grep-ignore: rule-2
         return bool(cls.subject) and cls.subject.owner_id is not None
@@ -2148,7 +2139,12 @@ class Workflow:
     @classmethod
     def _get_row_type(cls) -> str:
         """The subject type of the rows that the workflow works on."""
-        return cls._app_server_row["type"] if cls._app_server_row else cls.subject.subject_type
+        return cls.subject.subject_type
+
+    @classmethod
+    def _has_rows_in_app_server(cls) -> bool:
+        """Whether the workflow works on rows that only the app server can read."""
+        return False
 
     @classmethod
     def _validate_subject(cls, subject: "Subject | StoredSubject | None") -> None:
@@ -2344,8 +2340,6 @@ class Workflow:
         kind in words."""
         if cls.manifest:
             return cls.manifest.get_label()
-        if cls._app_server_file:
-            return cls._app_server_file["label"]
         return get_display_label(cls.kind)
 
     @classmethod
@@ -2355,8 +2349,6 @@ class Workflow:
         nothing."""
         if cls.manifest and cls.manifest.record:
             return cls.records[cls.manifest.record].get_label()
-        if cls._app_server_row:
-            return cls._app_server_row["label"]
         if cls.subject:
             return get_display_label(cls.subject.subject_type)
 
@@ -2365,15 +2357,32 @@ class Workflow:
         """The slug of the saved agent that the file of the workflow names, if it does."""
         if cls.manifest:
             return cls.manifest.agent
-        return cls._app_server_file["agent"] if cls._app_server_file else None
 
     @classmethod
     def list_file_steps(cls) -> list["WorkflowStep"]:
         """The steps of the file of the workflow, in its order. A workflow of Python code has
         none."""
-        if cls.manifest:
-            return cls.manifest.steps
-        return cls._app_server_file["steps"] if cls._app_server_file else []
+        return cls.manifest.steps if cls.manifest else []
+
+    @classmethod
+    def list_sign_in_events(cls) -> set[str]:
+        """The events that start the workflow of a Workflow file on a sign-in. A watcher polls
+        a sign-in that lists the file for them."""
+        if cls.manifest and cls.subject is Connection:
+            return set(cls.manifest.runs.on_event)
+        return set()
+
+    @classmethod
+    def _get_app_server_operation(cls) -> str | None:
+        """The operation of the app server that starts the workflow from a chat. None for a
+        workflow that runs in web."""
+        return
+
+    @classmethod
+    def _list_app_server_text_outputs(cls) -> list[str]:
+        """The outputs that can hold the answer in text, as the app server names them. Empty
+        for a workflow that runs in web."""
+        return []
 
     @classmethod
     def _get_start_question(cls) -> str:
@@ -2384,8 +2393,6 @@ class Workflow:
         # Only a file describes its workflow in words for a person.
         if cls.manifest:
             description = cls.manifest.description
-        elif cls._app_server_file:
-            description = cls._app_server_file["description"]
         # A tool of a Python app can start another workflow first, such as the one that
         # prepares a new repository. The question then names the tool.
         elif tool and (command := get_command_name(tool)):
@@ -2448,7 +2455,7 @@ class Workflow:
                 "workflow body. Call it there."
             )
         if route_call := current_route_call.get():
-            return await route_call.start(
+            return await route_call.save_start(
                 db_session(),
                 cls.kind,
                 input=cls._dump_given_input(input_),
@@ -2787,7 +2794,7 @@ def _make_step(kind: str, name: str, method: Callable, retries: int) -> Callable
             if _in_step.get():
                 # A step inside a step is a part of it, as in DBOS.
                 return await _do()
-            return await replay.step(name, method=method, run=_do, retries=retries)
+            return await replay.run_step(name, method=method, call_method=_do, retries=retries)
 
         # A cancel of the run stops the step while it runs. An agent call in the step
         # then stops its agent.
@@ -3069,7 +3076,7 @@ class CallCode:
         """What the call gives to the workflow."""
         return self.output.to_result()
 
-    async def answer_prompt(self, question: Question) -> str:
+    async def answer_prompt(self, question: OperationQuestion) -> str:
         """The prompt, in the app server, from what core says about the sandbox."""
         context = await self.workflow.get_prompt_context(**self.context)
         if self.instruction.prompt_text:
@@ -3080,7 +3087,7 @@ class CallCode:
         workspace.host = RemoteHost(question.ssh_username)
         return await self.render_with(template, context, workspace, question.paths)
 
-    def answer_output(self, question: Question) -> dict:
+    def answer_output(self, question: OperationQuestion) -> dict:
         """What the output of the agent means, in the app server: the files that core must
         store first, or else the event and the artifact."""
         output, files = self.parse_output(question.output)
@@ -3525,7 +3532,7 @@ class Instruction:
             }
 
         async def prepare() -> dict:
-            question = replay.call.question
+            question = replay.request.question
             token = _in_step.set(True)
             try:
                 async with autocommit_session():
@@ -3542,7 +3549,7 @@ class Instruction:
                 _in_step.reset(token)
 
         done = await replay.ask_core("instruction", name, prepare)
-        output, files = replay.read_saved(
+        output, files = replay.read_saved_result(
             replay.position - 1, lambda: code.parse_output(done["output"])
         )
         for file in files:

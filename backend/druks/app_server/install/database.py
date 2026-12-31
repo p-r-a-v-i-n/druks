@@ -10,20 +10,19 @@ from psycopg.sql import SQL, Identifier, Literal
 from sqlalchemy import URL, Connection, Engine, make_url, text
 from sqlalchemy.exc import ProgrammingError
 
+from druks.app_server.constants import BACKUP_SCHEMA
 from druks.settings import Settings
-
-from .constants import BACKUP_SCHEMA
 
 logger = logging.getLogger(__name__)
 
 DRUKBOX_DATABASE = "drukbox"
 # Each password that Druks derives from the secrets key has a label of its own. A change of
 # this one changes the password of each installation.
-_PASSWORD_LABEL = b"druks-app-server-login-v1"
+_APP_SERVER_PASSWORD_LABEL = b"druks-app-server-login-v1"
 _TABLES_PASSWORD_LABEL = b"druks-apps-tables-login-v1"
 # The tables of the apps database that copy rows of core, which a row of an app can link.
 # Each has the argument of ``copies.read_copies`` for its rows.
-COPIED_TABLES = {"accounts": "accounts", "vault": "sign_ins", "files": "files"}
+COPIED_TABLES = {"accounts": "account_ids", "vault": "sign_in_ids", "files": "file_ids"}
 
 _LIST_OPEN_DATABASES = text(
     "SELECT datname FROM pg_database"
@@ -33,7 +32,7 @@ _LIST_OPEN_DATABASES = text(
 )
 
 
-def get_login_name(database: str) -> str:
+def get_app_server_login_name(database: str) -> str:
     """The login of the app server for ``database``. Two installations on one server name two
     databases, so each gets a login of its own."""
     return f"{database}_server"
@@ -52,11 +51,11 @@ def derive_secret(settings: Settings, label: bytes) -> str:
     return hmac.new(first_key.encode(), label, hashlib.sha256).hexdigest()
 
 
-def get_login_password(settings: Settings) -> str:
-    return derive_secret(settings, _PASSWORD_LABEL)
+def get_app_server_password(settings: Settings) -> str:
+    return derive_secret(settings, _APP_SERVER_PASSWORD_LABEL)
 
 
-def get_tables_url(settings: Settings) -> URL:
+def get_tables_login_url(settings: Settings) -> URL:
     """The address of the apps database with the login of the tables, as web dials it."""
     url = make_url(settings.apps_database_url.get_secret_value())
     return url.set(
@@ -65,11 +64,11 @@ def get_tables_url(settings: Settings) -> URL:
     )
 
 
-def create_apps_database(core: Engine, apps: Engine) -> bool:
-    """Make the database of ``apps`` and the login of the app server, and give the login its
-    rights. False when the login of ``core`` is not permitted to make them."""
-    database = apps.url.database
-    login = get_login_name(database)
+def create_apps_database(core_engine: Engine, apps_engine: Engine) -> bool:
+    """Make the database of ``apps_engine`` and the login of the app server, and give the login its
+    rights. False when the login of ``core_engine`` is not permitted to make them."""
+    database = apps_engine.url.database
+    login = get_app_server_login_name(database)
     tables = get_tables_login_name(database)
     names = {
         "database": Identifier(database),
@@ -77,7 +76,7 @@ def create_apps_database(core: Engine, apps: Engine) -> bool:
         "tables": Identifier(tables),
     }
     # CREATE DATABASE runs in no transaction.
-    with core.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+    with core_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
         try:
             if not connection.scalar(
                 text("SELECT 1 FROM pg_roles WHERE rolname = :login"), {"login": login}
@@ -116,7 +115,7 @@ def create_apps_database(core: Engine, apps: Engine) -> bool:
             )
             return False
         _close_core_databases(connection)
-    with apps.begin() as connection:
+    with apps_engine.begin() as connection:
         # The login of the tables makes the tables of the apps.
         _execute(connection, "GRANT CREATE, USAGE ON SCHEMA public TO {tables}", **names)
         # That login also makes the backups of the tables that an install changes. The login
@@ -161,43 +160,45 @@ def _close_core_databases(connection: Connection) -> None:
         )
 
 
-def protect_table(apps: Engine, table: str) -> None:
+def revoke_app_server_rights(apps_engine: Engine, table: str) -> None:
     """Take from the login of the app server each right on ``table``."""
-    with apps.begin() as connection:
+    with apps_engine.begin() as connection:
         _execute(
             connection,
             "REVOKE ALL ON {table} FROM {login}",
             table=Identifier(table),
-            login=Identifier(get_login_name(apps.url.database)),
+            login=Identifier(get_app_server_login_name(apps_engine.url.database)),
         )
 
 
-def open_copies(apps: Engine) -> None:
+def let_tables_login_write_copies(apps_engine: Engine) -> None:
     """Let the login of the tables link the copies of the rows of core, and write them: the
     move of an app brings the accounts, the sign-ins and the files that its rows name.
     The app server writes these copies too, so this gives the SQL of an app server no right that
     the app server does not have."""
-    with apps.begin() as connection:
+    with apps_engine.begin() as connection:
         for table in COPIED_TABLES:
             _execute(
                 connection,
                 "GRANT SELECT, INSERT, UPDATE, REFERENCES ON {table} TO {tables}",
                 table=Identifier(table),
-                tables=Identifier(get_tables_login_name(apps.url.database)),
+                tables=Identifier(get_tables_login_name(apps_engine.url.database)),
             )
 
 
-def set_login_password(connection: Connection, settings: Settings) -> bool:
+def set_app_server_password(connection: Connection, settings: Settings) -> bool:
     """Give the login of the app server the password of these settings. False when the server has no
     such login, or the login of core is not permitted to change it."""
     url = make_url(settings.apps_database_url.get_secret_value())
-    return _set_password(connection, get_login_name(url.database), get_login_password(settings))
+    return _set_password(
+        connection, get_app_server_login_name(url.database), get_app_server_password(settings)
+    )
 
 
 def set_tables_password(connection: Connection, settings: Settings) -> bool:
     """Give the login of the tables the password of these settings, as
-    ``set_login_password`` does for the login of the app server."""
-    url = get_tables_url(settings)
+    ``set_app_server_password`` does for the login of the app server."""
+    url = get_tables_login_url(settings)
     return _set_password(connection, url.username, url.password)
 
 

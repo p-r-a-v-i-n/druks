@@ -35,21 +35,13 @@ from druks import workflows
 from druks.accounts.enums import Role
 from druks.accounts.models import Account
 from druks.api import server
-from druks.app_server import (
-    actions,
-    constants,
-    events,
-    hosts,
-    install,
-    packages,
-    secrets,
-    signature,
-)
+from druks.app_server import actions, constants, events, signature
 from druks.app_server.client import AppServerClient
 from druks.app_server.constants import STARTING
-from druks.app_server.database import get_login_name
 from druks.app_server.exceptions import AppServerDownError, InstallError
-from druks.app_server.routes import join_openapi
+from druks.app_server.install import hosts, install, packages, secrets
+from druks.app_server.install.database import get_app_server_login_name, get_tables_login_name
+from druks.app_server.routes import add_openapi_documents
 from druks.database import _ALEMBIC_INI, configure_session, get_session, session_scope
 from druks.durable import Run, RunState
 from druks.durable import engine as durable_engine
@@ -192,7 +184,7 @@ class AppServers:
         serve = ["apps", "serve", "--host", "127.0.0.1", "--port", str(port), "--release", release]
         environment = get_environment(self.folder, self.database_url) | {
             "DRUKS_APP_SERVER_SECRET": secrets.get_app_server_secret(settings, app_server_id),
-            "DRUKS_SECRETS_KEY": secrets.get_encryption_keys(settings),
+            "DRUKS_SECRETS_KEY": secrets.get_app_server_encryption_keys(settings),
         }
         python = sys.executable
         if self.has_own_python:
@@ -298,7 +290,7 @@ async def installation(apps_engine, tmp_path_factory):
         raise HTTPException(status_code=404, detail=f"Unknown API path: /api/{path}")
 
     # As web does at its start, when it has no app server yet.
-    join_openapi(web, {})
+    add_openapi_documents(web, {})
     create_mcp_app(web)
     started = AppServers(
         tmp_path_factory.mktemp("app_servers"), apps_engine.url.render_as_string(False)
@@ -318,7 +310,7 @@ async def installation(apps_engine, tmp_path_factory):
         patches.undo()
         started.end()
         shutdown()
-        install._client = install._declared = None
+        install.connected_app_server = install.ConnectedAppServer()
         actions.configure_apps_engine(None)
         watchers.configure_app_server(None)
         await web_apps_engine.dispose()
@@ -357,7 +349,7 @@ async def admin(installation) -> dict[str, str]:
 async def folder(installation):
     """The manifests folder. After the test it has the files of before again, and the app server
     serves them."""
-    files = install.read_files(installation.settings.manifests_dir)
+    files = install.read_file_texts(installation.settings.manifests_dir)
     yield installation.settings.manifests_dir
     for path in installation.settings.manifests_dir.glob("*.yaml"):
         path.unlink()
@@ -366,8 +358,9 @@ async def folder(installation):
     # A test that failed can leave a package, which an app server with the Python of the suite would
     # install there.
     shutil.rmtree(installation.settings.data_dir / constants.PACKAGES_FOLDER, ignore_errors=True)
-    if (await install._client.get_health())["files"] != packages.get_digest(files, ["field_notes"]):
-        await install.install(installation.web, is_confirmed=True)
+    health = await install.connected_app_server.client.get_health()
+    if health["files"] != packages.get_files_digest(files, ["field_notes"]):
+        await install.install(installation.web, is_risk_confirmed=True)
 
 
 @pytest.fixture
@@ -406,7 +399,7 @@ async def test_the_first_install_starts_an_app_server_with_the_files_and_makes_t
     assert "jotter_jot" in inspect(apps_engine).get_table_names()
     app_server = install.read_app_server(installation.settings)
     assert set(installation.app_servers.processes) == {app_server["host_id"]}
-    assert install._client.url == app_server["url"]
+    assert install.connected_app_server.client.url == app_server["url"]
 
 
 async def test_an_install_goes_live_in_the_running_web(installation, client, folder):
@@ -480,7 +473,7 @@ async def test_an_app_that_does_not_load_refuses_the_install_until_druks_toml_tu
     assert set(installation.app_servers.processes) == {app_server["host_id"]}
 
     # The start of web takes the other apps, so that one app does not stop each of them.
-    done = await install.install(installation.web, is_strict=False)
+    done = await install.install(installation.web, needs_all_apps=False)
 
     assert list(done["failed_apps"]) == ["field_notes"]
     assert done["apps"] == ["jotter"]
@@ -493,7 +486,7 @@ async def test_an_app_that_does_not_load_refuses_the_install_until_druks_toml_tu
     assert (
         install.read_app_server(installation.settings)["app_server_id"] != failed["app_server_id"]
     )
-    assert [app["name"] for app in install._declared["manifest"]["apps"]] == ["jotter"]
+    assert [app["name"] for app in install.connected_app_server.manifest["apps"]] == ["jotter"]
 
 
 async def test_the_requests_wait_only_for_a_change_that_the_app_server_of_before_cannot_live_with(
@@ -515,16 +508,16 @@ async def test_the_requests_wait_only_for_a_change_that_the_app_server_of_before
     with apps_engine.begin() as connection:
         connection.execute(text("INSERT INTO jotter_jot (title) VALUES ('zero')"))
     (folder / "jotter.yaml").write_text(JOTTER.replace(", key: true", ""))
-    old_app_server = install._client.url
+    old_app_server = install.connected_app_server.client.url
     with pytest.raises(InstallError) as refused:
         await install.install(installation.web)
     assert "DROP CONSTRAINT jotter_jot_title_key: ban-drop-constraint: " in str(refused.value)
     assert "run `druks apps install --confirm`" in str(refused.value)
     assert inspect(apps_engine).get_unique_constraints("jotter_jot")
     assert not held
-    assert install._client.url == old_app_server
+    assert install.connected_app_server.client.url == old_app_server
 
-    loosened = await install.install(installation.web, is_confirmed=True)
+    loosened = await install.install(installation.web, is_risk_confirmed=True)
 
     assert loosened["table_changes"] == [
         "ALTER TABLE jotter_jot ALTER COLUMN title DROP NOT NULL",
@@ -626,7 +619,7 @@ async def test_a_save_that_the_install_refuses_changes_no_file(
         raise InstallError("The new app server did not answer in 90 seconds.")
 
     with monkeypatch.context() as broken:
-        broken.setattr(install, "_wait_until_ready", refuse)
+        broken.setattr(install, "_wait_until_app_server_answers", refuse)
         saved = await client.put(
             "/api/workflows/files/greet.yaml",
             json={"text": GREET.replace("Hello", "Hi"), "changedAt": opened["changedAt"]},
@@ -667,7 +660,7 @@ async def test_a_delete_of_a_broken_file_needs_no_valid_folder(installation, cli
 async def test_a_save_takes_an_app_that_failed_in_the_app_server_of_before(
     installation, client, admin, folder, with_proof_app
 ):
-    await install.install(installation.web, is_strict=False)
+    await install.install(installation.web, needs_all_apps=False)
     opened = await read_file(client, "greet.yaml", admin)
 
     saved = await client.put(
@@ -695,9 +688,43 @@ async def test_a_move_that_fails_leaves_web_on_the_app_server_of_before(
             await install.install(installation.web)
 
     assert await greet(installation) == {"greeting": "Hello Ada"}
-    assert install._client.url == app_server["url"]
+    assert install.connected_app_server.client.url == app_server["url"]
     assert install.read_app_server(installation.settings) == app_server
     assert set(installation.app_servers.processes) == {app_server["host_id"]}
+
+
+async def test_a_commit_that_fails_after_the_move_takes_web_back(
+    installation, folder, apps_engine, monkeypatch
+):
+    app_server = install.read_app_server(installation.settings)
+    (folder / "greet.yaml").write_text(GREET.replace("Hello", "Hi"))
+    (folder / "jotter.yaml").write_text(JOTTER.replace(", key: true", ""))
+    switch = install.switch_to_app_server
+    moved_to = []
+
+    def switch_and_end_the_connection(*args) -> None:
+        switch(*args)
+        moved_to.append(install.connected_app_server.client.url)
+        with apps_engine.begin() as connection:
+            connection.execute(
+                text(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = :login"
+                ),
+                {"login": get_tables_login_name(apps_engine.url.database)},
+            )
+
+    with monkeypatch.context() as broken:
+        broken.setattr(install, "switch_to_app_server", switch_and_end_the_connection)
+        with pytest.raises(InstallError):
+            await install.install(installation.web, is_risk_confirmed=True)
+
+    assert moved_to and moved_to != [app_server["url"]]
+    assert install.connected_app_server.client.url == app_server["url"]
+    assert inspect(apps_engine).get_unique_constraints("jotter_jot")
+    assert set(installation.app_servers.processes) == {app_server["host_id"]}
+    # The requests that the install held go on.
+    async with asyncio.timeout(60):
+        assert await greet(installation) == {"greeting": "Hello Ada"}
 
 
 async def test_a_failure_after_the_move_keeps_the_new_app_server_and_the_file_of_a_save(
@@ -715,7 +742,7 @@ async def test_a_failure_after_the_move_keeps_the_new_app_server_and_the_file_of
         raise ConnectionError("Drukbox is down")
 
     with monkeypatch.context() as broken:
-        broken.setattr(install, "_refresh_web", fail)
+        broken.setattr(install, "_update_web_after_switch", fail)
         broken.setattr(hosts, "stop_app_server", stop)
         saved = await client.put(
             "/api/workflows/files/greet.yaml",
@@ -743,7 +770,7 @@ async def test_a_cancel_after_the_move_keeps_the_file_that_the_new_app_server_ru
         raise asyncio.CancelledError
 
     with monkeypatch.context() as broken, pytest.raises(asyncio.CancelledError):
-        broken.setattr(install, "_refresh_web", cancel)
+        broken.setattr(install, "_update_web_after_switch", cancel)
         await change_file(installation.web, folder / "greet.yaml", text)
 
     assert (folder / "greet.yaml").read_text() == text
@@ -758,7 +785,7 @@ async def test_a_run_of_a_file_goes_on_in_an_app_server_of_another_release(
 
     with monkeypatch.context() as later:
         # As after an install or a removal of a Python package.
-        later.setattr(packages, "get_release", lambda wheels: "another-release")
+        later.setattr(packages, "get_release_name", lambda wheels: "another-release")
         await install.install(installation.web)
         await answer(client, run_id)
         run = await wait_for(installation.engine, run_id, RunState.FINISHED, RunState.FAILED)
@@ -771,31 +798,30 @@ async def test_the_first_move_that_fails_gives_its_own_error(installation, monke
     def fail(manifests) -> None:
         raise RuntimeError("no watcher declares")
 
-    client, declared = install._client, install._declared
-    install._remove_declared(installation.web)
-    monkeypatch.setattr(install, "_client", None)
+    client = install.connected_app_server.client
+    manifest = install.connected_app_server.manifest
+    install.connected_app_server.remove_declared(installation.web)
+    monkeypatch.setattr(install.connected_app_server, "client", None)
     monkeypatch.setattr(install, "declare_watchers", fail)
     try:
         with pytest.raises(RuntimeError, match="no watcher declares"):
             install.switch_to_app_server(
                 installation.web,
                 install.read_app_server(installation.settings),
-                declared["manifest"],
+                manifest,
                 {},
-                [],
-                {},
+                {"packages": []},
             )
-        assert not install._client
+        assert not install.connected_app_server.client
     finally:
         monkeypatch.undo()
-        install._client = client
+        install.connected_app_server.client = client
         install.switch_to_app_server(
             installation.web,
             install.read_app_server(installation.settings),
-            declared["manifest"],
+            manifest,
             {},
-            [],
-            {},
+            {"packages": []},
         )
     assert await greet(installation) == {"greeting": "Hello Ada"}
 
@@ -808,7 +834,7 @@ async def test_after_a_start_web_keeps_the_app_server_that_serves_the_folder(ins
     assert install.read_app_server(installation.settings) == app_server
 
     # web did not reach the app server at its start, and the app server runs.
-    install._remove_declared(installation.web)
+    install.connected_app_server.remove_declared(installation.web)
     assert not get_workflow("greet-a-guest")
     await install.ensure_app_server(installation.web)
 
@@ -843,9 +869,11 @@ async def test_web_takes_an_app_server_of_another_protocol_as_gone(installation,
     monkeypatch.setattr(signature, "PROTOCOL", "another")
 
     with pytest.raises(AppServerDownError):
-        install.read_manifest(installation.settings, install.read_app_server(installation.settings))
+        install.read_app_server_manifest(
+            installation.settings, install.read_app_server(installation.settings)
+        )
     with pytest.raises(FatalError):
-        await install._client.get_health()
+        await install.connected_app_server.client.get_health()
 
 
 async def test_after_a_start_web_replaces_an_app_server_of_another_image(installation):
@@ -889,7 +917,7 @@ async def test_a_confirmed_install_still_needs_squawk(
     with monkeypatch.context() as gone:
         gone.setattr(constants, "SQUAWK", ("no-such-squawk",))
         with pytest.raises(InstallError, match="does not start"):
-            await install.install(installation.web, is_confirmed=True)
+            await install.install(installation.web, is_risk_confirmed=True)
 
     assert inspect(apps_engine).get_unique_constraints("jotter_jot")
 
@@ -897,7 +925,7 @@ async def test_a_confirmed_install_still_needs_squawk(
 async def test_at_its_start_web_asks_the_app_server_what_it_declares(installation):
     app_server = install.read_app_server(installation.settings)
 
-    manifest = install.read_manifest(installation.settings, app_server)
+    manifest = install.read_app_server_manifest(installation.settings, app_server)
 
     assert [workflow["kind"] for workflow in manifest["workflows"]] == [
         "confirm-a-guest",
@@ -905,7 +933,7 @@ async def test_at_its_start_web_asks_the_app_server_what_it_declares(installatio
     ]
     nobody = app_server | {"url": f"http://127.0.0.1:{get_free_port()}"}
     with pytest.raises(AppServerDownError, match="ConnectError"):
-        install.read_manifest(installation.settings, nobody)
+        install.read_app_server_manifest(installation.settings, nobody)
     # An answer that the secret of the app server did not sign is not the answer of the app server.
     stranger = HTTPServer(("127.0.0.1", 0), Stranger)
     threading.Thread(target=stranger.serve_forever, daemon=True).start()
@@ -914,33 +942,30 @@ async def test_at_its_start_web_asks_the_app_server_what_it_declares(installatio
         with pytest.raises(
             AppServerDownError, match="HTTP 200 with no signature of the app server"
         ):
-            install.read_manifest(installation.settings, unsigned)
+            install.read_app_server_manifest(installation.settings, unsigned)
     finally:
         stranger.shutdown()
         stranger.server_close()
 
 
 async def test_before_web_has_its_app_server_a_run_answers_that_druks_starts_its_apps(
-    installation, client, monkeypatch
+    installation, client
 ):
     run_id = await start(installation.engine, "confirm-a-guest", person="Eve")
     await wait_for(installation.engine, run_id, RunState.PARKED)
-    declared = install._declared
+    manifest = install.connected_app_server.manifest
 
-    with monkeypatch.context() as starting:
-        install._remove_declared(installation.web)
-        starting.setattr(install, "_declared", None)
-        waiting = await client.post(f"/api/runs/{run_id}/resume", json={"control": "continue"})
+    install.connected_app_server.remove_declared(installation.web)
+    waiting = await client.post(f"/api/runs/{run_id}/resume", json={"control": "continue"})
     assert (waiting.status_code, waiting.json()["detail"]) == (503, STARTING)
     assert waiting.headers["retry-after"] == "5"
 
     install.switch_to_app_server(
         installation.web,
         install.read_app_server(installation.settings),
-        declared["manifest"],
+        manifest,
         {},
-        [],
-        {},
+        {"packages": []},
     )
     await answer(client, run_id)
     finished = await wait_for(installation.engine, run_id, RunState.FINISHED, RunState.FAILED)
@@ -1008,14 +1033,14 @@ async def test_the_route_of_the_command_takes_only_its_bearer(installation, clie
     )
     assert calls == [
         {
-            "is_confirmed": False,
+            "is_risk_confirmed": False,
             "repository": "",
             "commit": "",
             "token": "",
             "removed_package": "",
         },
         {
-            "is_confirmed": True,
+            "is_risk_confirmed": True,
             "repository": "https://git.example/guests",
             "commit": "c0",
             "token": "key",
@@ -1081,7 +1106,7 @@ async def test_web_with_no_app_server_files_no_schedule_for_it():
 async def test_before_web_has_its_app_server_an_unknown_path_answers_that_druks_starts_its_apps(
     monkeypatch,
 ):
-    monkeypatch.setattr(install, "is_starting", lambda: True)
+    monkeypatch.setattr(install, "is_waiting_for_app_server", lambda: True)
     with pytest.raises(HTTPException) as starting:
         await server.api_not_found("jotter/pages")
     assert (starting.value.status_code, starting.value.detail) == (503, STARTING)
@@ -1221,7 +1246,7 @@ async def test_an_install_takes_the_python_package_of_an_app_from_a_repository(
     await install.ensure_app_server(installation.web)
     assert install.read_app_server(installation.settings) == changed
     [wheel] = [path for path in (data_dir / constants.PACKAGES_FOLDER).iterdir() if path.is_dir()]
-    record = packages.read_record(data_dir)
+    record = packages.read_package_record(data_dir)
     assert list(record["wheels"]) == [wheel.name]
 
     # Druks keeps the versions of its own dependencies.
@@ -1231,13 +1256,13 @@ async def test_an_install_takes_the_python_package_of_an_app_from_a_repository(
     with pytest.raises(ManifestError, match="'acme_guests' names no installed package"):
         await install.install(installation.web, removed_package="acme_guests")
     assert await read_greeting() == "Welcome"
-    assert packages.read_record(data_dir) == record
+    assert packages.read_package_record(data_dir) == record
 
     (folder / "guests.yaml").unlink()
     removed = await install.install(installation.web, removed_package="acme_guests")
 
     assert (removed["apps"], removed["packages"]) == (["jotter"], [])
-    assert not packages.read_record(data_dir)["wheels"]
+    assert not packages.read_package_record(data_dir)["wheels"]
 
 
 GUEST_WORKFLOWS = """\
@@ -1526,7 +1551,7 @@ async def test_an_install_moves_the_tables_of_a_python_app_and_runs_its_migratio
         assert await core.scalar(text("SELECT token FROM ledger_book")) == sealed
     with apps_engine.connect() as connection:
         rights = "SELECT has_table_privilege(:login, 'alembic_version_ledger', :right)"
-        login = get_login_name(apps_engine.url.database)
+        login = get_app_server_login_name(apps_engine.url.database)
         assert [
             connection.scalar(text(rights), {"login": login, "right": right})
             for right in ("SELECT", "UPDATE")
@@ -1544,12 +1569,12 @@ async def test_an_install_moves_the_tables_of_a_python_app_and_runs_its_migratio
 
     with monkeypatch.context() as broken, pytest.raises(RuntimeError, match="no switch"):
         broken.setattr(install, "declare_watchers", fail)
-        await install.install(installation.web, is_confirmed=True, **third)
+        await install.install(installation.web, is_risk_confirmed=True, **third)
     # The tables go back too, so the app server of before still fits them.
     assert read_kinds() == ["a; 100%", "b"]
     assert len((await client.get(books)).json()) == 2
 
-    changed = await install.install(installation.web, is_confirmed=True, **third)
+    changed = await install.install(installation.web, is_risk_confirmed=True, **third)
 
     backups = [name.split("_2")[0] for name in changed["table_backups"]]
     assert backups == [
@@ -1575,8 +1600,8 @@ async def test_an_install_moves_the_tables_of_a_python_app_and_runs_its_migratio
     assert len((await client.get(books)).json()) == 2
 
     # A restart of web finds the app server that runs.
-    manifest = install._declared["manifest"]
-    install._remove_declared(installation.web)
+    manifest = install.connected_app_server.manifest
+    install.connected_app_server.remove_declared(installation.web)
     assert (await client.get("/app/ledger/entry.js")).status_code == 404
     app_server = install.read_app_server(settings)
     install.connect_running_app_server(installation.web, settings, app_server, manifest)

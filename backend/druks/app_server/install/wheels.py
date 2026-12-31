@@ -11,8 +11,9 @@ from asyncio.subprocess import PIPE
 from importlib.metadata import distributions
 from pathlib import Path
 
-from .exceptions import CallRefusedError
-from .packages import get_name, normalize_name
+from druks.app_server.exceptions import CallRefusedError
+
+from .packages import get_package_name, normalize_package_name
 
 
 async def install_wheels(
@@ -34,7 +35,7 @@ async def install_wheels(
             wheels = {
                 wheel: content
                 for wheel, content in wheels.items()
-                if get_name(wheel) != get_name(built)
+                if get_package_name(wheel) != get_package_name(built)
             }
         given = folder / "given"
         given.mkdir()
@@ -42,13 +43,13 @@ async def install_wheels(
             (given / wheel).write_bytes(content)
         if built:
             (folder / "built" / built).rename(given / built)
-        names = {get_name(wheel.name) for wheel in given.iterdir()}
-        versions = _list_versions()
+        names = {get_package_name(wheel.name) for wheel in given.iterdir()}
+        versions = _list_installed_versions()
         pins = folder / "pins.txt"
         pins.write_text(
             "\n".join(f"{name}=={versions[name]}" for name in versions if name not in names)
         )
-        await _run(
+        await _run_command(
             "The app server cannot install the packages",
             *("uv", "pip", "install", "--python", sys.executable, "--no-build"),
             *("--constraint", str(pins), *(["--no-index"] if is_resolved else [])),
@@ -57,12 +58,12 @@ async def install_wheels(
         importlib.invalidate_caches()
         added = [
             f"{name}=={version}"
-            for name, version in _list_versions().items()
+            for name, version in _list_installed_versions().items()
             if name not in versions and name not in names
         ]
         if added:
             # uv has no command that downloads a wheel.
-            await _run(
+            await _run_command(
                 "The app server cannot download the dependencies of the packages",
                 *("uvx", "--python", sys.executable, "pip", "download", "--quiet"),
                 *("--no-deps", "--only-binary", ":all:", "--dest", str(given), *added),
@@ -78,7 +79,7 @@ async def _build_wheel(folder: Path, source: bytes) -> str:
         raise CallRefusedError(
             422, "package_refused", f"The app server cannot unpack the repository: {error}"
         ) from error
-    await _run(
+    await _run_command(
         "The app server cannot build the package",
         *("uv", "build", "--wheel", "--python", sys.executable),
         *("--out-dir", str(folder / "built"), str(folder / "source")),
@@ -87,14 +88,15 @@ async def _build_wheel(folder: Path, source: bytes) -> str:
     return wheel.name
 
 
-def _list_versions() -> dict[str, str]:
+def _list_installed_versions() -> dict[str, str]:
     """The version of each package of this Python, by its name."""
     return {
-        normalize_name(distribution.name): distribution.version for distribution in distributions()
+        normalize_package_name(distribution.name): distribution.version
+        for distribution in distributions()
     }
 
 
-async def _run(failure: str, *command: str) -> None:
+async def _run_command(failure: str, *command: str) -> None:
     process = await asyncio.create_subprocess_exec(*command, stdout=PIPE, stderr=PIPE)
     _, errors = await process.communicate()
     if process.returncode:

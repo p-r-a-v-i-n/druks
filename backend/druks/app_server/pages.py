@@ -49,25 +49,23 @@ class AppServerSummary(SubjectSummary, extra="allow"):
     """A summary of the app, whose own class is only in the app server."""
 
 
-def declare_pages(app: dict) -> dict:
-    """The attributes that give the class of an app its pages, as its manifest ``app`` lists
-    them."""
+def declare_pages(app_manifest: dict) -> dict:
+    """The attributes that give an ``AppServerApp`` its pages, as ``app_manifest`` lists them."""
     pages = {}
     # A parent comes before its children, and the order of the tabs is that of the app.
-    for page in sorted(app["pages"], key=lambda page: page["order"]):
-        pages[page["name"]] = _declare_page(page, pages.get(page["parent"]))
-    routes = [pages[page["name"]] for page in app["pages"]]
-    operations = {entry["id"]: Operation(**entry) for entry in app["operations"]}
+    for page in sorted(app_manifest["pages"], key=lambda page: page["order"]):
+        pages[page["name"]] = _make_page_route(page, pages.get(page["parent"]))
+    routes = [pages[page["name"]] for page in app_manifest["pages"]]
+    operations = {entry["id"]: Operation(**entry) for entry in app_manifest["operations"]}
     return {
-        "navigation": app["navigation"],
-        "pages": classmethod(lambda cls: routes),
-        "operations": classmethod(lambda cls: operations),
-        "subject_types": classmethod(lambda cls: app["subject_types"]),
-        "has_subject": classmethod(_has_subject),
+        "navigation": app_manifest["navigation"],
+        "_pages": routes,
+        "_operations": operations,
+        "_subject_types": app_manifest["subject_types"],
     }
 
 
-def _declare_page(page: dict, parent: PageRoute | None) -> PageRoute:
+def _make_page_route(page: dict, parent: PageRoute | None) -> PageRoute:
     async def read_page() -> None:
         """The function of the page is only in the app server, which ``make_page_router`` asks."""
 
@@ -76,7 +74,7 @@ def _declare_page(page: dict, parent: PageRoute | None) -> PageRoute:
     return PageRoute(page["path"], read_page, label=page["label"], parent=parent, subject=subject)
 
 
-async def _has_subject(
+async def has_subject(
     app: type[App], session: AsyncSession, subject_type: str, subject_id: str
 ) -> bool:
     if subject_type not in app.subject_types():
@@ -91,46 +89,46 @@ def make_page_router(app: type[App]) -> APIRouter:
     router = APIRouter(prefix="/pages", tags=[f"{app.name}:pages"])
 
     async def read_page(
-        request: Request,
+        http_request: Request,
         session: SessionDep,
         account: Account = Depends(current_account),
         conversation: Conversation | None = Depends(current_conversation),
     ) -> Response:
-        copies = await read_copies(session, accounts=[account.id], app=app)
+        copies = await read_copies(session, account_ids=[account.id], app=app)
         copies["deleted_files"] = await FileRecord.get_deletion_times(session, app.name)
-        call = app_server_routes.describe_request(
+        request = app_server_routes.make_route_request(
             app.app_server,
             app,
-            request,
+            http_request,
             account,
             conversation,
             copies=copies,
             overrides=await SettingsOverride.get_app_overrides(session, app.name),
         )
         if app.has_app_file:
-            needs = await _read_needs(session, app, account)
-            call["needs"] = needs.model_dump(mode="json")
+            needs = await _read_page_needs(session, app, account)
+            request["needs"] = needs.model_dump(mode="json")
         # The app server can take long.
         await session.commit()
-        answer = await read_app_server(app, app.app_server.read_page(call))
-        await app_server_routes.check_confirmation(session, conversation, answer)
+        answer = await read_or_refuse(app, app.app_server.read_page(request))
+        await app_server_routes.ask_to_confirm_start(session, conversation, answer)
         values = {
-            **await _read_statuses(session, app, answer["marked_subjects"], account),
-            **await _read_activity(session, app, answer["marked_activity"], account),
+            **await _read_marked_statuses(session, app, answer["marked_subjects"], account),
+            **await _read_marked_activity(session, app, answer["marked_activity"], account),
         }
         if values:
             page = _fill_marks(json.loads(base64.b64decode(answer["body"])), values)
             answer["body"] = base64.b64encode(json.dumps(page).encode())
-        return await app_server_routes.finish(answer)
+        return await app_server_routes.do_actions_and_respond(answer)
 
     for path in ("", "/{path:path}"):
         router.add_api_route(path, read_page, methods=["GET"], include_in_schema=False)
     return router
 
 
-async def _read_needs(session: AsyncSession, app: type[App], account: Account) -> PageNeeds:
+async def _read_page_needs(session: AsyncSession, app: type[App], account: Account) -> PageNeeds:
     """What a page of the App file of ``app`` reads in the tables of core."""
-    form_types = app._app_server_form_types
+    form_types = app._form_types
     services = [
         service for service in registry.service_registry.all() if service.slug in form_types
     ]
@@ -138,13 +136,13 @@ async def _read_needs(session: AsyncSession, app: type[App], account: Account) -
     overview_kinds = [
         workflow.kind
         for workflow in app.workflows.all()
-        if workflow._app_server_file
-        and workflow._app_server_file["start_operation"]
-        and not workflow._app_server_row
+        if workflow._get_app_server_operation() and not workflow._has_rows_in_app_server()
     ]
+    work = file_pages.get_runs_needing_attention(app, app.subject_types(), account)
+    rows = await session.execute(select(*(work.c[name] for name in RowRun.model_fields)))
     return PageNeeds(
-        row_runs=await _list_row_runs(session, app, account),
-        row_statuses=await _list_row_statuses(session, app, account),
+        row_runs=[RowRun.model_validate(dict(row)) for row in rows.mappings()],
+        row_statuses=await _list_unfinished_row_statuses(session, app, account),
         # The app server knows which rows have a page, and leaves out the questions about them.
         questions=await file_pages.list_open_questions(app, [], account),
         recent_runs=await file_pages.list_recent_runs(overview_kinds, account),
@@ -153,14 +151,7 @@ async def _read_needs(session: AsyncSession, app: type[App], account: Account) -
     )
 
 
-async def _list_row_runs(session: AsyncSession, app: type[App], account: Account) -> list[RowRun]:
-    work = file_pages.get_runs_needing_attention(app, app.subject_types(), account)
-    columns = [work.c[name] for name in RowRun.model_fields]
-    rows = await session.execute(select(*columns))
-    return [RowRun.model_validate(dict(row)) for row in rows.mappings()]
-
-
-async def _list_row_statuses(
+async def _list_unfinished_row_statuses(
     session: AsyncSession, app: type[App], account: Account
 ) -> list[RowStatus]:
     """The status of each row of ``app`` whose work did not finish. The page shows a row whose
@@ -177,24 +168,24 @@ async def _list_row_statuses(
     ]
 
 
-async def _read_statuses(
-    session: AsyncSession, app: type[App], marked: dict[str, list[str]], account: Account
+async def _read_marked_statuses(
+    session: AsyncSession, app: type[App], marked_subjects: dict[str, list[str]], account: Account
 ) -> dict[str, dict]:
-    """The status of each subject of ``marked``, by its mark."""
+    """The status of each subject of ``marked_subjects``, by its mark."""
     statuses = {}
-    if subjects := {mark: tuple(subject) for mark, subject in marked.items()}:
+    if subjects := {mark: tuple(subject) for mark, subject in marked_subjects.items()}:
         found = await app.get_statuses_for_subjects(session, list(subjects.values()), account)
         for mark, subject in subjects.items():
             statuses[mark] = found[subject].model_dump(mode="json", by_alias=True)
     return statuses
 
 
-async def _read_activity(
-    session: AsyncSession, app: type[App], marked: dict[str, dict], account: Account
+async def _read_marked_activity(
+    session: AsyncSession, app: type[App], marked_activity: dict[str, dict], account: Account
 ) -> dict[str, list[dict]]:
-    """The lines of each ``SubjectActivity`` of ``marked``, by its mark."""
+    """The lines of each ``SubjectActivity`` of ``marked_activity``, by its mark."""
     lines = {}
-    for mark, shown in marked.items():
+    for mark, shown in marked_activity.items():
         identity = subject_type, subject_id = tuple(shown["subject"])
         limits = {identity: shown["limit"]}
         if subject_type == Connection.subject_type:
@@ -210,17 +201,17 @@ async def _read_activity(
     return lines
 
 
-def _fill_marks(value: object, values: dict[str, object]) -> object:
-    """``value``, a part of the JSON of a page, with each of ``values`` in the place of its
-    mark."""
-    match value:
+def _fill_marks(page_part: object, values_by_mark: dict[str, object]) -> object:
+    """``page_part``, a part of the JSON of a page, with each of ``values_by_mark`` in the place
+    of its mark."""
+    match page_part:
         case dict():
-            return {name: _fill_marks(each, values) for name, each in value.items()}
+            return {name: _fill_marks(each, values_by_mark) for name, each in page_part.items()}
         case list():
-            return [_fill_marks(each, values) for each in value]
+            return [_fill_marks(each, values_by_mark) for each in page_part]
         case str():
-            return values.get(value, value)
-    return value
+            return values_by_mark.get(page_part, page_part)
+    return page_part
 
 
 def make_board_routers(app: type[App]) -> list[APIRouter]:
@@ -243,7 +234,7 @@ async def _list_summaries(
     *,
     subject_id: str | None = None,
 ) -> list[AppServerSummary]:
-    copies = await read_copies(session, accounts=[account.id] if account else [])
+    copies = await read_copies(session, account_ids=[account.id] if account else [])
     overrides = await SettingsOverride.get_app_overrides(session, app.name)
     # The app server can take long.
     await session.commit()
@@ -265,7 +256,7 @@ async def _list_summaries(
         "subject_type": subject_type,
         "subject_id": subject_id,
     }
-    summaries = await read_app_server(app, app.app_server.list_summaries(request))
+    summaries = await read_or_refuse(app, app.app_server.list_summaries(request))
     return [AppServerSummary.model_validate(summary) for summary in summaries]
 
 
@@ -280,7 +271,7 @@ async def _get_summary(
     return summaries[0] if summaries else None
 
 
-async def read_app_server(app: type[App], reading: Awaitable[T]) -> T:
+async def read_or_refuse(app: type[App], reading: Awaitable[T]) -> T:
     """What the app server of ``app`` answers to a read, or the error of the route."""
     try:
         return await reading
@@ -294,60 +285,64 @@ async def read_app_server(app: type[App], reading: Awaitable[T]) -> T:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(error)) from error
 
 
-async def count_pages(
+async def read_page_counts(
     session: AsyncSession,
     apps: Sequence[type[App]],
-    waiting: dict[str, list[dict]],
+    waiting_subjects: dict[str, list[dict]],
     account: Account,
 ) -> dict[str, dict[str, int]]:
     """The number beside each page of ``apps``, by the name of the app and the address of the
-    page. ``waiting`` holds the subject of each question for the account, by app. An app whose
-    app server does not answer has no numbers."""
+    page. ``waiting_subjects`` holds the subject of each question for the account, by app. An app
+    whose app server does not answer has no numbers."""
 
-    async def count(app: type[App]) -> dict[str, int]:
+    async def read_app_counts(app: type[App]) -> dict[str, int]:
         request = {
             "app": app.name,
             "release": app.app_server.release,
             "account_id": account.id,
             "copies": copies,
-            "waiting": waiting[app.name],
+            "waiting": waiting_subjects[app.name],
         }
         try:
-            return await app.app_server.count_pages(request)
+            return await app.app_server.read_page_counts(request)
         except (AppServerDownError, FatalError) as error:
             logger.warning("The app %s shows no page counts. %s", app.name, error)
             return {}
 
-    copies = await read_copies(session, accounts=[account.id])
+    copies = await read_copies(session, account_ids=[account.id])
     # An app server can take seconds to answer.
     await session.commit()
-    asked = [app for app in apps if waiting.get(app.name)]
-    counts = await asyncio.gather(*(count(app) for app in asked))
-    return {app.name: pages for app, pages in zip(asked, counts, strict=True)}
+    waiting_apps = [app for app in apps if waiting_subjects.get(app.name)]
+    counts = await asyncio.gather(*(read_app_counts(app) for app in waiting_apps))
+    return {app.name: pages for app, pages in zip(waiting_apps, counts, strict=True)}
 
 
-async def read_rows(
+async def read_run_rows(
     session: AsyncSession, runs: Sequence[Row], account: Account
 ) -> dict[str, dict[tuple[str, str], dict]]:
     """What the app servers say about the row of each of ``runs``, by the name of the app and the
     type and the id of the row: whether it ``is_deleted``, whether ``account`` sees it, and
     then its ``title`` and its ``parents``. An app whose app server does not answer has no rows."""
 
-    async def read(app: type[App]) -> dict[tuple[str, str], dict]:
+    async def read_app_rows(app: type[App]) -> dict[tuple[str, str], dict]:
         request = {
             "app": app.name,
             "release": app.app_server.release,
             "account_id": account.id,
             "copies": copies,
-            "rows": asked[app],
+            "rows": identities_by_app[app],
         }
         try:
-            return dict(zip(asked[app], await app.app_server.read_rows(request), strict=True))
+            return dict(
+                zip(
+                    identities_by_app[app], await app.app_server.read_run_rows(request), strict=True
+                )
+            )
         except (AppServerDownError, FatalError) as error:
             logger.warning("The Inbox shows less of the rows of the app %s. %s", app.name, error)
             return {}
 
-    asked = defaultdict(list)
+    identities_by_app = defaultdict(list)
     for run in runs:
         workflow = registry.get_workflow(run.kind)
         app = registry.get_app(workflow.app) if workflow.app else None
@@ -355,14 +350,14 @@ async def read_rows(
             identity = (run.subject_type, run.subject_id)
             # The run holds what the Inbox shows of a row of a Python app that everyone sees.
             is_unknown = app.has_app_file or (
-                workflow._app_server_row and workflow._has_owned_rows()
+                workflow._has_rows_in_app_server() and workflow._has_owned_rows()
             )
-            if is_unknown and identity not in asked[app]:
-                asked[app].append(identity)
+            if is_unknown and identity not in identities_by_app[app]:
+                identities_by_app[app].append(identity)
     answers = []
-    if asked:
-        copies = await read_copies(session, accounts=[account.id])
+    if identities_by_app:
+        copies = await read_copies(session, account_ids=[account.id])
         # An app server can take seconds to answer.
         await session.commit()
-        answers = await asyncio.gather(*(read(app) for app in asked))
-    return {app.name: rows for app, rows in zip(asked, answers, strict=True)}
+        answers = await asyncio.gather(*(read_app_rows(app) for app in identities_by_app))
+    return {app.name: rows for app, rows in zip(identities_by_app, answers, strict=True)}

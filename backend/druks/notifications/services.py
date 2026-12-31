@@ -287,7 +287,7 @@ async def check_answerer(session: AsyncSession, run: Run, account_id: str | None
     # The admin of a number answers the questions of its chats.
     is_asked_of_its_account = not (
         workflow.subject
-        or workflow._app_server_row
+        or workflow._has_rows_in_app_server()
         or approver
         or conversation
         and conversation.admin_account_id

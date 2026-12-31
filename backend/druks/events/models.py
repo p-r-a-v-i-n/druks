@@ -163,11 +163,11 @@ class Event(Base):
                         )
                     )
             for workflow in owner.workflows.all():
-                if workflow._app_server_row and workflow._has_owned_rows():
+                if workflow._has_rows_in_app_server() and workflow._has_owned_rows():
                     statement = statement.where(
                         sa.or_(
                             cls.app != owner.name,
-                            cls.subject_type.is_distinct_from(workflow._app_server_row["type"]),
+                            cls.subject_type.is_distinct_from(workflow._get_row_type()),
                             cls.payload["run"]
                             .as_string()
                             .in_(
@@ -258,7 +258,7 @@ class Event(Base):
         """Record a subject's domain fact and notify subscribers, in the session's
         transaction. A failing subscriber rolls the domain change back with it."""
         # The durable package imports this module.
-        from druks.app_server.replay import get_app_server_call
+        from druks.app_server.runs.replay import get_app_server_call
         from druks.durable.exceptions import WorkflowError
 
         try:

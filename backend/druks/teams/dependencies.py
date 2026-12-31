@@ -7,8 +7,8 @@ from sqlalchemy import select
 from druks.accounts.dependencies import current_account, current_session_account
 from druks.accounts.models import Account
 from druks.api.dependencies import SessionDep
-from druks.app_server import install
 from druks.app_server.constants import RETRY_SOON, STARTING
+from druks.app_server.install import install
 from druks.browser.models import BrowserEntry, BrowserRecording
 from druks.chat.bots.service import get_bot_connection
 from druks.chat.models import Conversation
@@ -42,7 +42,7 @@ async def check_run(account: Account, run: Run, not_found_error: ObjectNotFound)
     workflow = run.workflow
     if await run.is_hidden_from(account):
         raise not_found_error
-    if not workflow and install.is_starting():
+    if not workflow and install.is_waiting_for_app_server():
         # The app server declares the workflow of the run in a moment.
         raise HTTPException(status_code=503, detail=STARTING, headers=RETRY_SOON)
     if not workflow:

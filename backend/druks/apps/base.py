@@ -163,18 +163,6 @@ class App:
     manifest: "ClassVar[spec.App | None]" = None
     # The app server that runs the code of the app. None for an app that runs in web.
     app_server: "ClassVar[AppServerClient | None]" = None
-    # For an app of the app server: the events for which a watcher polls a sign-in that lists
-    # the app, as ``manifests.steps.list_sign_in_events`` says, and the events of its Python
-    # subscribers.
-    _app_server_sign_in_events: ClassVar[Sequence[str]] = ()
-    _app_server_subscriber_events: ClassVar[Sequence[str]] = ()
-    # The fields of its settings, whose class is only in the app server, as
-    # ``SettingsFieldResponse`` has them.
-    _app_server_settings: ClassVar[Sequence[dict]] = ()
-    # The types of the values that the forms of its App file ask for.
-    _app_server_form_types: ClassVar[Sequence[str]] = ()
-    # When an install changed the code of the app. None when no install did.
-    _app_server_changed_at: ClassVar[datetime | None] = None
     # The app's declared ``Settings`` inner class, if it has one. It holds the values
     # that the operator sets for the app itself, not for one of its workflows. It
     # has the same role as the ``Settings`` of a workflow.
@@ -243,7 +231,7 @@ class App:
         the app that it called. Raises ``TypeError`` when the app declares no
         ``Settings``. Raises ``ValueError`` without the refused value when the settings
         refuse a value."""
-        from druks.app_server.replay import get_app_server_call
+        from druks.app_server.runs.replay import get_app_server_call
         from druks.db import db_session
         from druks.user_settings.models import SettingsOverride
 
@@ -297,10 +285,7 @@ class App:
         from druks.db import db_session
         from druks.user_settings.models import SettingsOverride
 
-        model = cls.settings_model
-        # Empty for an app that runs in web.
-        in_app_server = [described["name"] for described in cls._app_server_settings]
-        if field not in (in_app_server or (model.model_fields if model else ())):
+        if field not in cls._list_setting_names():
             raise ValueError(
                 f"{cls.name} has no setting {field!r}. Set a field that its Settings declares."
             )
@@ -318,9 +303,22 @@ class App:
             cls.name,
             field,
             value,
-            # The app server loads no app with a secret setting.
-            is_secret=not in_app_server and field_kind(model.model_fields[field]) == "secret",
+            is_secret=cls._is_secret_setting(field),
         )
+
+    @classmethod
+    def _list_setting_names(cls) -> list[str]:
+        return list(cls.settings_model.model_fields) if cls.settings_model else []
+
+    @classmethod
+    def _is_secret_setting(cls, field: str) -> bool:
+        return field_kind(cls.settings_model.model_fields[field]) == "secret"
+
+    @classmethod
+    def _list_app_server_settings(cls) -> Sequence[dict]:
+        """The fields of the settings whose class is only in the app server, as
+        ``SettingsFieldResponse`` has them. Empty for an app that runs in web."""
+        return ()
 
     @classmethod
     async def check_setting(cls, field: str, value, *, is_saving: bool = True):
@@ -328,8 +326,6 @@ class App:
         settings do not take it beside the saved values. At a save, also when a live
         ``Choices`` does not list it: the choices can depend on another setting, which a
         person saves first."""
-        if cls.app_server:
-            return await cls._ask_app_server("value", field=field, value=value, is_saving=is_saving)
         model = cls.settings_model
         value = coerce_setting_value(model, field, value)
         current = (await cls.settings()).model_dump()
@@ -343,8 +339,6 @@ class App:
     @classmethod
     async def list_settings_problems(cls) -> dict[str, str]:
         """What ``clean()`` says about the saved settings, by field."""
-        if cls.app_server:
-            return await cls._ask_app_server("problems")
         return (await cls.settings()).clean()
 
     @classmethod
@@ -352,19 +346,7 @@ class App:
         """The choices that each live ``Choices`` of the settings lists, by field."""
         from druks.user_settings.reads import list_live_choices
 
-        if cls._app_server_settings:
-            return await cls._ask_app_server("choices")
         return await list_live_choices(cls.settings_model) if cls.settings_model else {}
-
-    @classmethod
-    async def _ask_app_server(cls, asks: str, **question):
-        """What the code of the app in the app server says about its settings, with the values
-        that an operator saved."""
-        from druks.db import db_session
-        from druks.user_settings.models import SettingsOverride
-
-        overrides = await SettingsOverride.get_app_overrides(db_session(), cls.name)
-        return await cls.app_server.ask_app_settings(cls.name, overrides, asks, **question)
 
     @classmethod
     async def get_cached(cls, key: str):
@@ -423,10 +405,9 @@ class App:
     @classmethod
     def get_change_since(cls, asked_at: datetime) -> datetime | None:
         """When the code of the app changed, if that was after ``asked_at``, the time of a
-        question. The answer then goes to other code than the code that asked."""
-        if cls._app_server_changed_at and cls._app_server_changed_at > asked_at:
-            return cls._app_server_changed_at
-        return None
+        question. The answer then goes to other code than the code that asked. None for an app
+        that runs in web, because no install changes it."""
+        return
 
     @classmethod
     async def read_ask(cls, session: AsyncSession, run: "Run") -> dict:
@@ -485,6 +466,22 @@ class App:
             if subject_class.subject_type == subject_type:
                 return bool(await subject_class.get_or_none(id=subject_id))
         return False
+
+    @classmethod
+    def list_sign_in_events(cls) -> set[str]:
+        """The events for which a watcher polls a sign-in that lists the app: those that a
+        record of its App file saves, and those that start a workflow on a sign-in."""
+        from druks.services import Connection
+
+        if not cls.manifest:
+            return set()
+        taken = [
+            workflow.manifest.runs.on_event
+            for workflow in cls.workflows.all()
+            if workflow.manifest and workflow.subject is Connection
+        ]
+        taken += [record.saves.on_event for record in cls.manifest.records if record.saves]
+        return set().union(*taken)
 
     @classmethod
     def pages(cls) -> "list[PageRoute]":
@@ -831,9 +828,9 @@ class App:
             session = db_session()
             account = await Account.get_current(session)
             if current_route_call.get():
-                from druks.app_server.requests import mark_page
+                from druks.app_server.reads import get_page_context
 
-                context = await mark_page(cls, page, account)
+                context = await get_page_context(cls, page, account)
             else:
                 context = await cls._get_serialization_context(session, page, account)
             return JSONResponse(page.model_dump(mode="json", by_alias=True, context=context))

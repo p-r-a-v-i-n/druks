@@ -128,9 +128,13 @@ For app-surface changes, inspect the proof app at
   installation keeps its files in `<DRUKS_DATA_DIR>/manifests/`.
 - **App server:** `backend/druks/app_server/` contains the server of
   `druks apps serve`, which loads the apps in a process with no DBOS and answers
-  the signed requests of core. It also contains the install: core starts a new
-  app server, gives it the manifest files, changes the tables, and moves the
-  running `web` to it. `docs/deployment.md` describes it.
+  the signed requests of core. `routes.py`, `webhooks.py`, `pages.py`, and
+  `events.py` run in `web`. `api.py`, `deliveries.py`, `reads.py`,
+  `subscribers.py`, and `settings.py` are their other side, in the app server.
+  Neither side imports the other. `runs/` contains the run of a workflow body.
+  `install/` contains the install: core starts a new app server, gives it the
+  manifest files, changes the tables, and moves the running `web` to it.
+  `docs/deployment.md` describes it.
 - **Services:** `backend/druks/services/` contains the base that every service
   shares and one package for each service of Druks, such as
   `backend/druks/services/github/`. A package holds the card of the service in

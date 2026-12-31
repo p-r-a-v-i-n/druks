@@ -116,7 +116,7 @@ async def get_workflow_settings(
                 "overridden": f"workflow:{kind}:{described['name']}" in overrides,
             }
         )
-        for described in workflow._app_server_settings
+        for described in workflow._list_app_server_settings()
     ]
     if workflow.every:
         # The schedule pair renders like any declared field. The label carries
@@ -183,7 +183,7 @@ async def list_app_setting_fields(
                 managed=name in configured,
             )
         )
-    for described in app._app_server_settings:
+    for described in app._list_app_server_settings():
         name = described["name"]
         value = await SettingsOverride.app_setting(
             session, app.name, name, described["default"], is_secret=False, overrides=overrides
@@ -218,7 +218,7 @@ async def get_app_settings(
         workflows=[
             await get_workflow_settings(session, workflow, overrides=overrides)
             for workflow in app.workflows.all()
-            if workflow.Settings.model_fields or workflow._app_server_settings or workflow.every
+            if workflow._list_setting_names() or workflow.every
         ],
         settings=await list_app_setting_fields(session, app, overrides=overrides),
     )

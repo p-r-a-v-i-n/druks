@@ -4,10 +4,10 @@ from datetime import UTC, datetime, timedelta
 
 import drukbox_sdk
 
+from druks.app_server.constants import SECRETS_HOST
 from druks.settings import Settings
 
 from . import secrets
-from .constants import SECRETS_HOST
 
 # The port of ``druks apps serve`` in the container. Drukbox publishes it on an address of
 # the machine of web.
@@ -18,7 +18,7 @@ _INSTALL_LEASE = timedelta(minutes=30)
 _KEEP_LEASE = timedelta(days=365 * 100)
 
 
-def _get_api(settings: Settings) -> drukbox_sdk.SandboxAPI:
+def _make_drukbox_api(settings: Settings) -> drukbox_sdk.SandboxAPI:
     return drukbox_sdk.SandboxAPI(
         base_url=settings.sandbox.service_url,
         token=settings.sandbox.service_token.get_secret_value(),
@@ -34,7 +34,7 @@ async def start_app_server(settings: Settings, app_server_id: str, release: str)
     Drukbox deletes the host after ``_INSTALL_LEASE``, unless ``keep_app_server`` keeps it. Drukbox
     can finish a host after web stopped and nobody waits for it."""
     command = ["druks", "apps", "serve", "--port", str(PORT), "--release", release]
-    api = _get_api(settings)
+    api = _make_drukbox_api(settings)
     try:
         host = await api.create_host(
             image=settings.app_server_image,
@@ -46,7 +46,7 @@ async def start_app_server(settings: Settings, app_server_id: str, release: str)
             accepts_secrets=True,
             secrets={
                 "druks-app-server": drukbox_sdk.Secret(
-                    value=secrets.get_token(settings, app_server_id),
+                    value=secrets.get_app_server_token(settings, app_server_id),
                     host=SECRETS_HOST,
                     auth_variable="DRUKS_APP_SERVER_TOKEN",
                 )
@@ -73,7 +73,7 @@ async def start_app_server(settings: Settings, app_server_id: str, release: str)
 
 async def keep_app_server(settings: Settings, app_server: dict) -> None:
     """Keep the host of ``app_server`` until ``stop_app_server`` deletes it."""
-    api = _get_api(settings)
+    api = _make_drukbox_api(settings)
     try:
         await api.renew_host(app_server["host_id"], expires_at=datetime.now(UTC) + _KEEP_LEASE)
     finally:
@@ -83,7 +83,7 @@ async def keep_app_server(settings: Settings, app_server: dict) -> None:
 async def stop_app_server(settings: Settings, app_server: dict) -> None:
     """Delete the host of ``app_server``, which ``start_app_server`` returned. A host that is
     gone is fine."""
-    api = _get_api(settings)
+    api = _make_drukbox_api(settings)
     try:
         await api.delete_host(app_server["host_id"])
     except drukbox_sdk.SandboxNotFoundError:

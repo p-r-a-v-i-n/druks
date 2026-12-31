@@ -9,7 +9,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from druks import models, registry, services
-from druks.app_server.packages import list_apps, list_folders, read_record
+from druks.app_server.install.packages import (
+    list_package_folders,
+    list_python_apps,
+    read_package_record,
+)
 from druks.apps import App
 from druks.manifests.check import check_manifests
 from druks.settings import get_settings
@@ -66,7 +70,9 @@ def load_installed_apps(
     register_enabled_services(
         {slug for slug, table in settings.services.items() if table.get("enabled", True)}
     )
-    package_folders = list_folders(settings.data_dir, read_record(settings.data_dir))
+    package_folders = list_package_folders(
+        settings.data_dir, read_package_record(settings.data_dir)
+    )
     manifests = checked
     if manifests is None:
         discover_apps(errors)
@@ -76,7 +82,9 @@ def load_installed_apps(
             installation=folder if folder.is_dir() else None,
             package_folders=package_folders,
         )
-    installed = {entry.name for entry in entry_points(group=_GROUP)} | list_apps(package_folders)
+    installed = {entry.name for entry in entry_points(group=_GROUP)} | list_python_apps(
+        package_folders
+    )
     files = {manifest.name: path for path, manifest in manifests.items() if manifest.kind == "App"}
     for name in tables:
         if name not in installed | set(files):

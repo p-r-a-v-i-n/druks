@@ -36,6 +36,13 @@ KEEPALIVE = [
 ]
 
 
+def _get_signature_headers(secret: bytes, method: str, path: str, body: bytes) -> dict[str, str]:
+    return {
+        signature.PROTOCOL_HEADER: signature.PROTOCOL,
+        signature.SIGNATURE_HEADER: signature.sign(secret, method, path, body),
+    }
+
+
 class AppServerClient:
     """An app server at ``url`` that serves ``release``. ``secret`` signs each message."""
 
@@ -60,51 +67,68 @@ class AppServerClient:
     ) -> tuple[str, dict[str, bytes]]:
         """Let the app server build ``source`` and install its wheel with ``wheels``, before it gets
         its files. Return what ``wheels.install_wheels`` gives there."""
-        call = {
+        request = {
             "source": b64encode(source).decode(),
             "wheels": {name: b64encode(wheel).decode() for name, wheel in wheels.items()},
             "is_resolved": is_resolved,
         }
-        answer = await self._request("/_druks/packages", call, method="PUT", timeout=300)
+        answer = await self._send("/_druks/packages", request, method="PUT", timeout=300)
         return answer["built"], {name: b64decode(wheel) for name, wheel in answer["wheels"].items()}
 
-    async def put_files(self, files: dict[str, str], disabled_apps: list[str]) -> dict:
-        """Give the app server its files, and the apps that druks.toml turns off. Return its
-        manifest."""
-        call = {"files": files, "disabled_apps": disabled_apps}
-        return await self._request("/_druks/files", call, method="PUT", timeout=120)
+    async def put_files(self, file_texts: dict[str, str], disabled_apps: list[str]) -> dict:
+        """Give the app server ``file_texts``, the text of each file by its name, and
+        the apps that druks.toml turns off. Return its manifest."""
+        request = {"files": file_texts, "disabled_apps": disabled_apps}
+        return await self._send("/_druks/files", request, method="PUT", timeout=120)
 
     async def list_table_changes(self, core_revisions: dict[str, str]) -> dict:
-        """What the tables of the apps of the app server need, as ``tables.list_changes`` and
-        ``tables.list_migrations`` give it."""
-        call = {"core_revisions": core_revisions}
-        return await self._request("/_druks/tables", call, timeout=READ_SECONDS)
+        """What the tables of the apps of the app server need, as
+        ``table_sql.list_app_file_changes`` and ``table_sql.list_python_app_migrations`` give it."""
+        request = {"core_revisions": core_revisions}
+        return await self._send("/_druks/tables", request, timeout=READ_SECONDS)
 
     def hold_requests(self) -> None:
         """Let each later request wait, while core changes a table in a way that the app server of
         before cannot live with."""
         self._is_open.clear()
 
-    def release_requests(self) -> None:
+    def resume_requests(self) -> None:
         """Send the requests that wait, and each later one."""
         self._is_open.set()
 
     async def get_manifest(self) -> dict:
         """What the app server declares, as it answered to its files."""
-        return await self._request("/_druks/manifest", None, method="GET", timeout=READ_SECONDS)
+        return await self._send("/_druks/manifest", None, method="GET", timeout=READ_SECONDS)
+
+    def read_manifest_at_start(self) -> dict:
+        """What ``get_manifest`` gives, for the start of web, which cannot await. Each answer that
+        is not the signed manifest raises ``AppServerDownError``: web then starts without the
+        app server."""
+        path = "/_druks/manifest"
+        headers = _get_signature_headers(self.secret, "GET", path, b"")
+        try:
+            answer = httpx.get(f"{self.url}{path}", headers=headers, timeout=3)
+        except httpx.TransportError as error:
+            raise AppServerDownError(f"{type(error).__name__} {error}".strip()) from error
+        signed = answer.headers.get(signature.SIGNATURE_HEADER, "")
+        if answer.status_code == 200 and signature.is_valid_signature(
+            signed, self.secret, "GET", path, answer.content
+        ):
+            return answer.json()
+        raise AppServerDownError(f"HTTP {answer.status_code} with no signature of the app server")
 
     async def get_health(self) -> dict:
         """The signed health of the app server: its release, the digest of its files, its apps."""
-        return await self._request("/_druks/health", None, method="GET", timeout=10)
+        return await self._send("/_druks/health", None, method="GET", timeout=10)
 
-    async def take_step(
-        self, run_id: str, call: dict, read_current: Callable[[], Awaitable[dict]]
+    async def send_step_request(
+        self, run_id: str, request: dict, read_current_fields: Callable[[], Awaitable[dict]]
     ) -> dict:
-        """The answer of the app server to ``call``, a ``StepCall`` without the fields that
-        ``read_current`` gives. This does not stop a call that goes on."""
+        """The answer of the app server to ``request``, a ``StepRequest`` without the fields that
+        ``read_current_fields`` gives. This does not stop a call that goes on."""
         try:
-            return await self._post_until_answered(
-                f"/_druks/runs/{run_id}/step", call, read_current=read_current
+            return await self._send_until_answered(
+                f"/_druks/runs/{run_id}/step", request, read_current_fields=read_current_fields
             )
         except AppServerDownError as error:
             raise FatalError(
@@ -114,25 +138,27 @@ class AppServerClient:
 
     async def list_timer_starts(self, kind: str, timer: dict) -> list[dict]:
         """What ``timer``, a ``Timer`` of the workflow ``kind``, starts."""
-        return (await self._ask_starts(kind, timer))["starts"]
+        return (await self._send_starts_request(kind, timer))["starts"]
 
     async def read_tick_rows(self, kind: str) -> dict:
         """What a tick of the workflow ``kind`` finds in the rows, as
         ``manifests.steps.read_tick_rows`` gives it."""
-        return await self._ask_starts(kind, None)
+        return await self._send_starts_request(kind, None)
 
-    async def _ask_starts(self, kind: str, timer: dict | None) -> dict:
+    async def _send_starts_request(self, kind: str, timer: dict | None) -> dict:
         request = {"kind": kind, "timer": timer}
-        return await self._post_until_answered("/_druks/starts", request, timeout=READ_SECONDS)
+        return await self._send_until_answered("/_druks/starts", request, timeout=READ_SECONDS)
 
     async def list_changed_fields(self, kind: str, approval: dict) -> dict[str, str]:
         """What ``list_changed_fields`` of the workflow ``kind`` gives for ``approval``. This
         calls one time, because a person waits for the answer."""
         request = {"kind": kind, **approval}
-        answer = await self._request("/_druks/approvals", request, timeout=READ_SECONDS)
+        answer = await self._send("/_druks/approvals", request, timeout=READ_SECONDS)
         return answer["changed_fields"]
 
-    async def check_setting(self, kind: str, overrides: dict, field: str, value: object) -> object:
+    async def check_workflow_setting(
+        self, kind: str, overrides: dict, field: str, value: object
+    ) -> object:
         """What ``Workflow._check_setting`` of the workflow ``kind`` gives. This calls one time,
         because a person waits for the answer."""
         request = {
@@ -143,62 +169,65 @@ class AppServerClient:
             "field": field,
             "value": value,
         }
-        return await self._ask_settings(request)
+        return await self._send_settings_request(request)
 
     async def ask_app_settings(
-        self, app: str, overrides: dict, asks: str, **question: object
+        self, app_name: str, overrides: dict, question: str, **details: object
     ) -> object:
-        """The answer of the app server to one question about the settings of ``app``, as
-        ``SettingsRequest`` says. This calls one time, because a person waits for the answer."""
+        """The answer of the app server to ``question`` about the settings of ``app_name``, with
+        the ``details`` that ``SettingsRequest`` names. This calls one time,
+        because a person waits for the answer."""
         request = {
             "release": self.release,
-            "app": app,
+            "app": app_name,
             "overrides": overrides,
-            "asks": asks,
-            **question,
+            "asks": question,
+            **details,
         }
-        return await self._ask_settings(request)
+        return await self._send_settings_request(request)
 
-    async def _ask_settings(self, request: dict) -> object:
-        answer = await self._request("/_druks/settings", request, timeout=READ_SECONDS)
+    async def _send_settings_request(self, request: dict) -> object:
+        answer = await self._send("/_druks/settings", request, timeout=READ_SECONDS)
         if refused_fields := answer.get("refused_fields"):
             raise InvalidSettingsError(request.get("app") or request["kind"], refused_fields)
         if refusal := answer.get("refusal"):
             raise ValueError(refusal)
         return answer["answer"]
 
-    async def poll(self, watcher: str, position: object, answers: list[dict]) -> dict:
-        """The next call of the client that the ``poll`` of the file ``watcher`` makes after
+    async def send_poll_request(
+        self, watcher_name: str, position: object, answers: list[dict]
+    ) -> dict:
+        """The next call of the client that the ``poll`` of the file ``watcher_name`` makes after
         ``answers``, or its end. The poll has a limit of its own."""
         request = {"release": self.release, "position": position, "answers": answers}
-        return await self._request(f"/_druks/watchers/{watcher}/poll", request)
+        return await self._send(f"/_druks/watchers/{watcher_name}/poll", request)
 
-    async def list_held_timers(self, app: str) -> dict[str, list[dict]]:
-        """The timers of the rows of ``app`` that hold a time ahead, by workflow. This calls
+    async def list_held_timers(self, app_name: str) -> dict[str, list[dict]]:
+        """The timers of the rows of ``app_name`` that hold a time ahead, by workflow. This calls
         one time, because the start of web waits for it."""
-        request = {"release": self.release, "app": app}
-        return (await self._request("/_druks/timers", request, timeout=READ_SECONDS))["timers"]
+        request = {"release": self.release, "app": app_name}
+        return (await self._send("/_druks/timers", request, timeout=READ_SECONDS))["timers"]
 
-    async def _post_until_answered(
+    async def _send_until_answered(
         self,
         path: str,
-        call: dict,
+        request: dict,
         *,
-        read_current: Callable[[], Awaitable[dict]] | None = None,
+        read_current_fields: Callable[[], Awaitable[dict]] | None = None,
         timeout: float | None = None,
     ) -> dict:
-        """The answer of the app server to ``call``. While the app server does not answer, this
-        calls again, each time with the fields that ``read_current`` gives then. It gives up
+        """The answer of the app server to ``request``. While the app server does not answer, this
+        calls again, each time with the fields that ``read_current_fields`` gives then. It gives up
         when a call fails ``GIVE_UP_SECONDS`` after the first one that failed. The time starts
         again after a call that went on for as long as that, because the app server was up."""
         first_failure = None
         wait = 1
         while True:
-            if read_current:
-                call = call | await read_current()
+            if read_current_fields:
+                request = request | await read_current_fields()
             started = time.monotonic()
             try:
-                return await self._request(path, call, timeout=timeout)
+                return await self._send(path, request, timeout=timeout)
             except AppServerDownError as error:
                 logger.warning("The app server did not answer %s. %s", path, error)
                 now = time.monotonic()
@@ -210,52 +239,51 @@ class AppServerClient:
             await asyncio.sleep(wait)
             wait = min(wait * 2, MAX_WAIT_SECONDS)
 
-    async def send_request(self, request: dict) -> dict:
+    async def send_route_request(self, request: dict) -> dict:
         """The answer of the app server to ``request``, a ``RouteRequest``. This calls one time: the
         route can have saved its writes also when no answer comes."""
-        return await self._request("/_druks/requests", request)
+        return await self._send("/_druks/requests", request)
 
-    async def ask_webhook(self, request: dict) -> dict:
+    async def send_webhook_request(self, request: dict) -> dict:
         """The answer of the app server to ``request``, a ``WebhookRequest``. This calls one time,
         because the sender of a delivery sends it again."""
-        return await self._request("/_druks/webhooks", request)
+        return await self._send("/_druks/webhooks", request)
 
-    async def send_event(self, request: dict) -> dict:
+    async def send_event_request(self, request: dict) -> dict:
         """The answer of the app server to ``request``, an ``EventRequest``. This calls one time."""
-        return await self._request("/_druks/events", request)
+        return await self._send("/_druks/events", request)
 
     async def read_page(self, request: dict) -> dict:
         """The answer of the app server to ``request``, a ``RouteRequest`` for a page."""
-        return await self._request("/_druks/pages", request, timeout=READ_SECONDS)
+        return await self._send("/_druks/pages", request, timeout=READ_SECONDS)
 
     async def list_summaries(self, request: dict) -> list[dict]:
         """The subjects that ``request``, a ``SummariesRequest``, asks for."""
-        answer = await self._request("/_druks/summaries", request, timeout=READ_SECONDS)
+        answer = await self._send("/_druks/summaries", request, timeout=READ_SECONDS)
         return answer["summaries"]
 
-    async def count_pages(self, request: dict) -> dict[str, int]:
+    async def read_page_counts(self, request: dict) -> dict[str, int]:
         """The number beside each page, for ``request``, a ``CountsRequest``."""
-        return (await self._request("/_druks/counts", request, timeout=COUNT_SECONDS))["counts"]
+        return (await self._send("/_druks/counts", request, timeout=COUNT_SECONDS))["counts"]
 
-    async def read_rows(self, request: dict) -> list[dict]:
+    async def read_run_rows(self, request: dict) -> list[dict]:
         """What an item of the Inbox shows of each row of ``request``, a ``RowsRequest``."""
-        return (await self._request("/_druks/rows", request, timeout=COUNT_SECONDS))["rows"]
+        return (await self._send("/_druks/rows", request, timeout=COUNT_SECONDS))["rows"]
 
-    async def _request(
-        self, path: str, call: dict | None, *, timeout: float | None = None, method: str = "POST"
+    async def _send(
+        self, path: str, request: dict | None, *, timeout: float | None = None, method: str = "POST"
     ) -> dict:
-        """The answer of the app server to ``call``. The whole call can take ``timeout``
+        """The answer of the app server to ``request``. The whole call can take ``timeout``
         seconds. With none, a step and a route take as long as they need."""
         await self._is_open.wait()
         url, secret = self.url, self.secret
-        if call and "release" in call:
+        if request and "release" in request:
             # The app server can be another one after the wait.
-            call = call | {"release": self.release}
-        body = json.dumps(call).encode() if call else b""
+            request = request | {"release": self.release}
+        body = json.dumps(request).encode() if request else b""
         headers = {
             "Content-Type": "application/json",
-            signature.PROTOCOL_HEADER: signature.PROTOCOL,
-            signature.SIGNATURE_HEADER: signature.sign(secret, method, path, body),
+            **_get_signature_headers(secret, method, path, body),
         }
         self.requests_in_flight[url] = self.requests_in_flight.get(url, 0) + 1
         try:
@@ -276,7 +304,7 @@ class AppServerClient:
         finally:
             self.requests_in_flight[url] -= 1
         signed = response.headers.get(signature.SIGNATURE_HEADER, "")
-        if not signature.is_signed(signed, secret, method, path, response.content):
+        if not signature.is_valid_signature(signed, secret, method, path, response.content):
             # A proxy before the app server answers a 5xx, and the app server a 401.
             if response.status_code >= 500:
                 raise AppServerDownError(f"HTTP {response.status_code}")

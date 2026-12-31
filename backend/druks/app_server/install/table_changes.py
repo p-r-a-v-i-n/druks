@@ -1,39 +1,30 @@
-"""The tables of the apps in the apps database. A new app server lists the changes of the App
-files, and writes the migrations of the Python apps as SQL. Core runs both with the login of
-the tables: no app server changes a table."""
+"""The changes of the tables of the apps in the apps database. Core checks the changes of the App
+files, and runs them and the migrations of the Python apps with the login of the tables: no app
+server changes a table. Core also moves the rows of an app from its own database, and makes the
+backups of the tables."""
 
 import asyncio
-import io
 import json
 from asyncio.subprocess import PIPE
 from datetime import UTC, datetime
 
 import psycopg
-from alembic import command
-from alembic.config import Config
-from alembic.migration import MigrationContext
-from alembic.operations import Operations, ops
-from alembic.script import ScriptDirectory
-from alembic.util import CommandError
 from psycopg.sql import SQL, Identifier, Literal
-from sqlalchemy import Connection, inspect, text
+from sqlalchemy import inspect, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
-from sqlalchemy.schema import AddConstraint, CreateTable
-from sqlalchemy_encrypted_field import EncryptedBytes, EncryptedJson, EncryptedText
 from sqlalchemy_encrypted_field.exceptions import SecretDecryptError
 from sqlalchemy_encrypted_field.utils import decrypt, encrypt
 
-from druks.database import encryption_keys, get_app_metadata, list_migration_histories
+from druks.app_server import constants, schemas
+from druks.app_server.copies import add_or_update_copies, read_copies
+from druks.database import encryption_keys
 from druks.manifests.constants import LONGEST_NAME
 from druks.manifests.exceptions import TableChangeError
-from druks.manifests.tables import get_table_owner, list_python_tables, list_table_changes
-from druks.registry import get_app, iter_apps
+from druks.manifests.tables import get_table_owner, list_python_tables
 from druks.settings import list_disabled_apps
 
-from . import constants, schemas
-from .copies import add_copies, read_copies
-from .database import COPIED_TABLES, get_login_name
+from .database import COPIED_TABLES, get_app_server_login_name
 
 # Postgres takes at most 65535 values in one statement.
 _IDS_IN_ONE_READ = 1000
@@ -48,190 +39,22 @@ _STARTS = {
 _REFUSED_IN_SQL = (";", "--", "/*")
 
 
-def list_changes(connection: Connection) -> dict:
-    """In the app server: what the tables of each App file need in the apps database, for core to
-    run. ``changes`` holds each change with its app, its table, its kind and its SQL. A new
-    table also has its columns, and its links apart, because core fills a table before it
-    adds its links. ``kept`` holds a line for each table and column that Druks keeps, and
-    ``refusals`` a line for each App file that ``druks init-db`` would refuse."""
-    changes = []
-    kept = []
-    refusals = []
-    for app in iter_apps():
-        if not app.manifest:
-            continue
-        try:
-            new_tables, operations, lines, _ = list_table_changes(connection, app)
-        except TableChangeError as error:
-            refusals.append(str(error))
-            continue
-        kept += lines
-        for table in new_tables:
-            create = CreateTable(table, include_foreign_key_constraints=[])
-            changes.append(
-                {
-                    "app": app.name,
-                    "table": table.name,
-                    "kind": "create_table",
-                    "sql": [_write(connection, create)],
-                    "columns": [column.name for column in table.columns],
-                    "links": [
-                        {
-                            "column": link.column_keys[0],
-                            "target": link.referred_table.name,
-                            "sql": _write(
-                                connection, AddConstraint(link, isolate_from_table=False)
-                            ),
-                        }
-                        for link in table.foreign_key_constraints
-                    ],
-                }
-            )
-        for operation in operations:
-            # ast-grep-ignore: rule-3 -- Alembic gives a class for each kind of change.
-            is_empty_column = isinstance(operation, ops.AddColumnOp) and operation.column.nullable
-            # ast-grep-ignore: rule-3 -- An UPDATE of Alembic has its table in the statement.
-            is_update = isinstance(operation, ops.ExecuteSQLOp)
-            changes.append(
-                {
-                    "app": app.name,
-                    "table": operation.sqltext.table.name if is_update else operation.table_name,
-                    "kind": "add_empty_column" if is_empty_column else "change",
-                    "sql": _write_operation(connection, operation),
-                }
-            )
-    return {"changes": changes, "kept": kept, "refusals": refusals}
-
-
-class _Statements(io.StringIO):
-    """The SQL that Alembic writes in place of running it. Alembic writes one statement at a
-    time, and SQL that an author writes can hold a semicolon, so this never splits text."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.found: list[str] = []
-
-    def write(self, sql: str) -> int:
-        statement = sql.strip().rstrip("; \n")
-        # Core holds the transaction.
-        if statement.upper() not in ("", "BEGIN", "COMMIT") and not statement.startswith(
-            "-- Running "
-        ):
-            self.found.append(statement)
-        return len(sql)
-
-
-def list_migrations(
-    connection: Connection, apps: list[str], core_revisions: dict[str, str]
-) -> dict:
-    """In the app server: the migrations that the tables of each of ``apps`` need, as SQL for
-    core to run. ``core_revisions`` holds the revision of the tables that core has of an app.
-
-    ``new`` makes the tables of an app that has none in the apps database. When core has
-    them, ``new`` ends at the revision of core, so that core can copy the rows. ``changes``
-    then goes on to the newest revision. ``tables`` holds the tables that the app has in the
-    apps database, for the backup, and ``encrypted`` holds the table and the name of each
-    encrypted column. ``refusals`` holds a line for each app whose migrations cannot become
-    SQL."""
-    migrations = []
-    refusals = []
-    in_apps = inspect(connection).get_table_names()
-    # A turned-off app keeps its tables, so its name counts too.
-    app_names = {*apps, *list_disabled_apps()}
-    # Alembic opens no database for SQL, and reads only the kind of it in the address. With no
-    # address it reads the settings of the environment, which the app server does not have.
-    for name, version_table, config in list_migration_histories("postgresql+psycopg://"):
-        if name not in apps:
-            continue
-        revision = None
-        if version_table in in_apps:
-            revision = connection.scalar(text(f'SELECT version_num FROM "{version_table}"'))
-        in_core = core_revisions.get(name)
-        new = []
-        changes = []
-        try:
-            if not revision:
-                new = _write_migrations(config, "", in_core or "head")
-            if revision or in_core:
-                changes = _write_migrations(config, revision or in_core, "head")
-        except CommandError as error:
-            refusals.append(
-                f"The migrations of the app {name} do not fit its tables, which are at the "
-                f"revision {revision or in_core}: {error}. Install a commit that has this "
-                "revision."
-            )
-            continue
-        except Exception as error:  # noqa: BLE001 — the code of a migration fails in any way
-            refusals.append(
-                f"The migrations of the app {name} cannot become SQL: {type(error).__name__}: "
-                f"{error}. A migration cannot read the database. Write each change with the "
-                "operations of Alembic, or as SQL in op.execute()."
-            )
-            continue
-        tables = get_app_metadata(get_app(name)).tables.values()
-        if new or changes:
-            migrations.append(
-                {
-                    "app": name,
-                    "new": new,
-                    "changes": changes,
-                    "tables": [
-                        table
-                        for table in sorted(in_apps)
-                        if get_table_owner(table, app_names) == name
-                    ],
-                    "encrypted": [
-                        [table.name, column.name]
-                        for table in tables
-                        for column in table.columns
-                        # ast-grep-ignore: rule-3 -- The type of a column of an author.
-                        if isinstance(column.type, EncryptedBytes | EncryptedJson | EncryptedText)
-                    ],
-                }
-            )
-    return {"migrations": migrations, "refusals": refusals}
-
-
-def _write_migrations(config: Config, start: str, end: str) -> list[str]:
-    config.output_buffer = statements = _Statements()
-    if start:
-        # Alembic refuses a range from a revision to itself.
-        head = ScriptDirectory.from_config(config).get_current_head()
-        if start == head:
-            return []
-    command.upgrade(config, f"{start}:{end}" if start else end, sql=True)
-    return statements.found
-
-
-def _write(connection: Connection, statement: CreateTable | AddConstraint) -> str:
-    return " ".join(str(statement.compile(dialect=connection.dialect)).split())
-
-
-def _write_operation(connection: Connection, operation: ops.MigrateOperation) -> list[str]:
-    """The SQL of one change, as Alembic writes it for a database that it does not open."""
-    script = io.StringIO()
-    context = MigrationContext.configure(
-        dialect=connection.dialect,
-        opts={"as_sql": True, "output_buffer": script, "literal_binds": True},
-    )
-    Operations(context).invoke(operation)
-    return [" ".join(part.split()) for part in script.getvalue().split(";\n") if part.strip()]
-
-
-def _is_table_of(app: str, table: str, app_names: set[str]) -> bool:
+def _is_table_of_app(app: str, table: str, all_app_names: set[str]) -> bool:
     """Whether ``table`` has the name of a table of ``app``, and not of one of Druks or of
-    another app of ``app_names``."""
-    return get_table_owner(table, app_names) == app and table not in list_python_tables()
+    another app of ``all_app_names``."""
+    return get_table_owner(table, all_app_names) == app and table not in list_python_tables()
 
 
-def check_changes(changes: list[dict], apps: list[str], app_names: set[str]) -> None:
-    """Raise ``TableChangeError`` for a change that is not on a table of one of ``apps``, the
+def check_table_changes(changes: list[dict], file_apps: list[str], all_app_names: set[str]) -> None:
+    """Raise ``TableChangeError`` for a change that is not on a table of one of ``file_apps``, the
     apps with an App file, or whose SQL is not one statement of its kind on that table. The
-    app server writes the SQL, and the app server runs the code of the apps. ``app_names`` holds
+    app server writes the SQL, and the app server runs the code of the apps. ``all_app_names`` holds
     each app of the installation, also one that is turned off."""
     for change in changes:
         table = change["table"]
-        if change["app"] not in apps or not _is_table_of(change["app"], table, app_names):
+        if change["app"] not in file_apps or not _is_table_of_app(
+            change["app"], table, all_app_names
+        ):
             raise TableChangeError(
                 f"The app server asks for a change of the table '{table}', which is no table of "
                 f"the App file '{change['app']}'. Druks changed no table. Read the code of "
@@ -261,8 +84,8 @@ def check_changes(changes: list[dict], apps: list[str], app_names: set[str]) -> 
                 )
 
 
-async def examine_changes(changes: list[dict]) -> list[str]:
-    """Give the SQL of ``changes``, which ``check_changes`` passed, to Squawk, and return a
+async def examine_with_squawk(changes: list[dict]) -> list[str]:
+    """Give the SQL of ``changes``, which ``check_table_changes`` passed, to Squawk, and return a
     line for each finding. A new table has no rows and no reader, so Squawk does not get its
     SQL. ``changes`` can also hold the migrations of a Python app, with the kind
     ``migration``. A change with a finding gets the kind ``change``, whatever kind the app server
@@ -309,34 +132,43 @@ async def examine_changes(changes: list[dict]) -> list[str]:
     return lines
 
 
-async def apply_changes(
-    core: AsyncConnection, apps: AsyncConnection, changes: list[dict], app_names: set[str]
+async def apply_table_changes(
+    core_connection: AsyncConnection,
+    apps_connection: AsyncConnection,
+    changes: list[dict],
+    all_app_names: set[str],
 ) -> list[str]:
-    """Run ``changes``, which ``check_changes`` passed, in the transaction of ``apps`` that the
-    caller holds. A failure there changes no table.
+    """Run ``changes``, which ``check_table_changes`` passed, in the transaction of
+    ``apps_connection`` that the caller holds. A failure there changes no table.
 
-    ``apps`` is a connection of the login of the tables, which is no superuser. The app server
-    wrote the SQL. SQL can leave a role that its session took. So the session itself has
+    ``apps_connection`` is a connection of the login of the tables, which is no superuser. The app
+    server wrote the SQL. SQL can leave a role that its session took. So the session itself has
     only the rights of that login.
 
     A new table of an App file that has no table in the apps database yet, and that the core
     database has, gets its rows from there, with the accounts, the sign-ins and the files
     that they name. This moves an App file from web to the app server. The tables of core stay as
-    they are, with each column that the file no longer has. ``app_names`` holds each app of
+    they are, with each column that the file no longer has. ``all_app_names`` holds each app of
     the installation, and says which app a table belongs to.
 
     Before a change that is not one of ``SAFE_KINDS``, back up the table. Return the name
     of each backup.
 
     Raise ``TableChangeError`` when the database refuses a statement."""
-    in_apps = set(await apps.run_sync(lambda connection: inspect(connection).get_table_names()))
-    in_core = set(await core.run_sync(lambda connection: inspect(connection).get_table_names()))
+    in_apps = set(
+        await apps_connection.run_sync(lambda connection: inspect(connection).get_table_names())
+    )
+    in_core = set(
+        await core_connection.run_sync(lambda connection: inspect(connection).get_table_names())
+    )
     # A change that waits for a lock fails, and the install can run again.
-    await apps.execute(text("SET LOCAL lock_timeout = '5s'"))
+    await apps_connection.execute(text("SET LOCAL lock_timeout = '5s'"))
     new_tables = [change for change in changes if change["kind"] == "create_table"]
-    await _let_app_server_write(apps)
-    await _run(apps, [statement for change in new_tables for statement in change["sql"]])
-    owners = {get_table_owner(table, app_names) for table in in_apps}
+    await _let_app_server_write_new_tables(apps_connection)
+    await _run_statements(
+        apps_connection, [statement for change in new_tables for statement in change["sql"]]
+    )
+    owners = {get_table_owner(table, all_app_names) for table in in_apps}
     moved_tables = [
         change
         for change in new_tables
@@ -345,18 +177,20 @@ async def apply_changes(
         and change["app"] not in owners
     ]
     for change in moved_tables:
-        await _copy_rows(core, apps, change)
-    await _copy_linked_rows(core, apps, moved_tables)
+        await _copy_rows(core_connection, apps_connection, change)
+    await _copy_linked_rows(core_connection, apps_connection, moved_tables)
     # Two records can link each other, so the links come after the rows.
-    await _run(apps, [link["sql"] for change in new_tables for link in change["links"]])
+    await _run_statements(
+        apps_connection, [link["sql"] for change in new_tables for link in change["links"]]
+    )
     backups = [
-        await _back_up_table(apps, table)
+        await _back_up_table(apps_connection, table)
         for table in sorted(
             {change["table"] for change in changes if change["kind"] not in constants.SAFE_KINDS}
         )
     ]
-    await _run(
-        apps,
+    await _run_statements(
+        apps_connection,
         [
             statement
             for change in changes
@@ -367,92 +201,100 @@ async def apply_changes(
     return backups
 
 
-async def read_core_revisions(core: AsyncConnection) -> dict[str, str]:
+async def read_core_revisions(core_connection: AsyncConnection) -> dict[str, str]:
     """The revision of the tables of each Python app that the core database has."""
     prefix = "alembic_version_"
-    names = await core.run_sync(lambda connection: inspect(connection).get_table_names())
+    names = await core_connection.run_sync(lambda connection: inspect(connection).get_table_names())
     return {
         name.removeprefix(prefix): revision
         for name in names
         if name.startswith(prefix)
-        and (revision := await core.scalar(text(f'SELECT version_num FROM "{name}"')))
+        and (revision := await core_connection.scalar(text(f'SELECT version_num FROM "{name}"')))
     }
 
 
-async def list_moved_apps(apps: AsyncConnection, core_revisions: dict[str, str]) -> set[str]:
+async def list_apps_to_move(
+    apps_connection: AsyncConnection, core_revisions: dict[str, str]
+) -> set[str]:
     """The apps of ``core_revisions`` whose tables an install moves: the apps database has no
     version table of them. The app server runs no app that is turned off, so it moves none."""
-    names = await apps.run_sync(lambda connection: inspect(connection).get_table_names())
+    names = await apps_connection.run_sync(lambda connection: inspect(connection).get_table_names())
     moved = {app for app in core_revisions if f"alembic_version_{app}" not in names}
     return moved - list_disabled_apps()
 
 
 async def apply_migrations(
-    core: AsyncConnection,
-    apps: AsyncConnection,
+    core_connection: AsyncConnection,
+    apps_connection: AsyncConnection,
     migrations: list[dict],
-    keys: str,
-    moved_apps: set[str],
-    app_names: set[str],
+    app_server_keys: str,
+    apps_to_move: set[str],
+    all_app_names: set[str],
 ) -> list[str]:
-    """Run ``migrations``, which ``list_migrations`` wrote in the app server, in the transaction of
-    ``apps`` that the caller holds, and return the name of each backup.
+    """Run ``migrations``, which ``list_python_app_migrations`` wrote in the app server, in the
+    transaction of ``apps_connection`` that the caller holds, and return the name of each backup.
 
     The author of the app wrote the SQL, and Druks trusts it: the login of the tables owns the
-    tables of every app. Each new table of an app of ``moved_apps`` gets its rows from core,
-    with its encrypted columns under ``keys``, the keys of the app server. The tables of core stay
-    as they are.
+    tables of every app. Each new table of an app of ``apps_to_move`` gets its rows from core, with
+    its encrypted columns under ``app_server_keys``, the keys of the app server. The tables of core
+    stay as they are.
 
     The rows of core are not of the author. So raise ``TableChangeError`` when a new table of
-    such an app is one of Druks or of another app. ``app_names`` holds each app of the
+    such an app is one of Druks or of another app. ``all_app_names`` holds each app of the
     installation, also one that is turned off."""
-    await apps.execute(text("SET LOCAL lock_timeout = '5s'"))
-    await _let_app_server_write(apps)
-    login = Identifier(get_login_name(apps.engine.url.database))
+    await apps_connection.execute(text("SET LOCAL lock_timeout = '5s'"))
+    await _let_app_server_write_new_tables(apps_connection)
+    login = Identifier(get_app_server_login_name(apps_connection.engine.url.database))
     backups = []
     for migration in migrations:
         app = migration["app"]
         version_table = f"alembic_version_{app}"
-        before = set(await _list_tables(apps))
-        await _run(apps, migration["new"])
-        if app in moved_apps:
+        before = set(await _list_tables_in_link_order(apps_connection))
+        await _run_statements(apps_connection, migration["new"])
+        if app in apps_to_move:
             made = [
                 table
-                for table in await _list_tables(apps)
+                for table in await _list_tables_in_link_order(apps_connection)
                 if table not in before and table != version_table
             ]
             for table in made:
-                if not _is_table_of(app, table, app_names):
+                if not _is_table_of_app(app, table, all_app_names):
                     raise TableChangeError(
                         f"The migrations of the app {app} make the table '{table}', which has "
                         "the name of a table of Druks or of another app, or does not start with "
                         f"'{app}_'. Druks changed no table. Give the table another name in the "
                         "app and in the core database."
                     )
-            await _move_rows(core, apps, made, migration["encrypted"], keys)
+            await _move_rows_from_core(
+                core_connection, apps_connection, made, migration["encrypted"], app_server_keys
+            )
         elif migration["changes"]:
-            backups += [await _back_up_table(apps, table) for table in migration["tables"]]
-        await _run(apps, migration["changes"])
+            backups += [
+                await _back_up_table(apps_connection, table) for table in migration["tables"]
+            ]
+        await _run_statements(apps_connection, migration["changes"])
         version = Identifier(version_table)
         revoke = SQL("REVOKE INSERT, UPDATE, DELETE ON {version} FROM {login}")
-        await apps.exec_driver_sql(revoke.format(version=version, login=login).as_string())
+        await apps_connection.exec_driver_sql(
+            revoke.format(version=version, login=login).as_string()
+        )
     return backups
 
 
-async def _list_tables(apps: AsyncConnection) -> list[str]:
+async def _list_tables_in_link_order(apps_connection: AsyncConnection) -> list[str]:
     """The tables of the apps database, each one after the tables that it links."""
-    found = await apps.run_sync(
+    found = await apps_connection.run_sync(
         lambda connection: inspect(connection).get_sorted_table_and_fkc_names()
     )
     return [table for table, _ in found if table]
 
 
-async def _move_rows(
-    core: AsyncConnection,
-    apps: AsyncConnection,
+async def _move_rows_from_core(
+    core_connection: AsyncConnection,
+    apps_connection: AsyncConnection,
     tables: list[str],
-    encrypted: list[list[str]],
-    keys: str,
+    encrypted_columns: list[list[str]],
+    app_server_keys: str,
 ) -> None:
     """Copy the rows of ``tables`` from core, with the accounts, the sign-ins and the files
     that they name."""
@@ -460,11 +302,11 @@ async def _move_rows(
         return
     # A migration can write rows of its own, and core has them too.
     names = SQL(", ").join(Identifier(table) for table in tables)
-    await apps.exec_driver_sql(SQL("TRUNCATE {names}").format(names=names).as_string())
+    await apps_connection.exec_driver_sql(SQL("TRUNCATE {names}").format(names=names).as_string())
     moved = [
         {
             "table": table,
-            "columns": await apps.run_sync(
+            "columns": await apps_connection.run_sync(
                 lambda sync, table=table: [
                     column["name"]
                     for column in inspect(sync).get_columns(table)
@@ -474,22 +316,22 @@ async def _move_rows(
             ),
             "links": [
                 {"column": link["constrained_columns"][0], "target": link["referred_table"]}
-                for link in await apps.run_sync(
+                for link in await apps_connection.run_sync(
                     lambda sync, table=table: inspect(sync).get_foreign_keys(table)
                 )
             ],
         }
         for table in tables
     ]
-    await _copy_linked_rows(core, apps, moved)
+    await _copy_linked_rows(core_connection, apps_connection, moved)
     # Core ran the triggers of the app when it wrote these rows.
-    await _switch_triggers(apps, tables, "DISABLE")
+    await _switch_triggers(apps_connection, tables, "DISABLE")
     for change in moved:
         try:
-            await _copy_rows(core, apps, change)
-            for table, column in encrypted:
+            await _copy_rows(core_connection, apps_connection, change)
+            for table, column in encrypted_columns:
                 if table == change["table"] and column in change["columns"]:
-                    await _encrypt_again(apps, table, column, keys)
+                    await _encrypt_column_again(apps_connection, table, column, app_server_keys)
         except (psycopg.Error, SecretDecryptError) as error:
             raise TableChangeError(
                 f"Druks did not move the rows of the table {change['table']} to the apps "
@@ -497,30 +339,32 @@ async def _move_rows(
                 "database, then run `druks apps install` again."
             ) from error
     # Postgres changes no table that has a check of a link ahead.
-    await apps.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
-    await _switch_triggers(apps, tables, "ENABLE")
+    await apps_connection.execute(text("SET CONSTRAINTS ALL IMMEDIATE"))
+    await _switch_triggers(apps_connection, tables, "ENABLE")
 
 
-async def _switch_triggers(apps: AsyncConnection, tables: list[str], state: str) -> None:
+async def _switch_triggers(apps_connection: AsyncConnection, tables: list[str], state: str) -> None:
     for table in tables:
         switch = SQL("ALTER TABLE {table} {state} TRIGGER USER")
-        await apps.exec_driver_sql(
+        await apps_connection.exec_driver_sql(
             switch.format(table=Identifier(table), state=SQL(state)).as_string()
         )
 
 
-async def _encrypt_again(apps: AsyncConnection, table: str, column: str, keys: str) -> None:
-    """Encrypt ``column`` of ``table``, which has the values of core, with ``keys``."""
+async def _encrypt_column_again(
+    apps_connection: AsyncConnection, table: str, column: str, app_server_keys: str
+) -> None:
+    """Encrypt ``column`` of ``table``, which has the values of core, with ``app_server_keys``."""
     name = f"{table}.{column}"
     names = {"table": Identifier(table), "column": Identifier(column)}
     read = SQL("SELECT ctid::text, {column} FROM {table} WHERE {column} <> ''").format(**names)
-    rows = (await apps.exec_driver_sql(read.as_string())).all()
+    rows = (await apps_connection.exec_driver_sql(read.as_string())).all()
     values = [(row, decrypt(bytes(value), name)) for row, value in rows]
     write = SQL("UPDATE {table} SET {column} = ").format(**names).as_string()
-    token = encryption_keys.set(keys)
+    token = encryption_keys.set(app_server_keys)
     try:
         for row, value in values:
-            await apps.execute(
+            await apps_connection.execute(
                 text(f"{write} :value WHERE ctid = CAST(:row AS tid)"),
                 {"value": encrypt(value, name), "row": row},
             )
@@ -528,7 +372,7 @@ async def _encrypt_again(apps: AsyncConnection, table: str, column: str, keys: s
         encryption_keys.reset(token)
 
 
-async def _back_up_table(apps: AsyncConnection, table: str) -> str:
+async def _back_up_table(apps_connection: AsyncConnection, table: str) -> str:
     """Back up the rows of ``table`` for a person who restores them by hand, and drop the
     backups of it that are too old to keep. Return the name of the backup."""
     time = datetime.now(UTC).strftime("%Y%m%d_%H%M%S_%f")
@@ -543,8 +387,8 @@ async def _back_up_table(apps: AsyncConnection, table: str) -> str:
         SQL("CREATE TABLE {backup} AS TABLE {table}").format(**names),
         SQL("COMMENT ON TABLE {backup} IS {of}").format(backup=names["backup"], of=Literal(table)),
     ]
-    await _run(apps, [statement.as_string() for statement in statements])
-    found = await apps.scalars(
+    await _run_statements(apps_connection, [statement.as_string() for statement in statements])
+    found = await apps_connection.scalars(
         text(
             "SELECT relname FROM pg_class WHERE relnamespace = to_regnamespace(:schema)"
             " AND obj_description(oid, 'pg_class') = :table ORDER BY relname DESC"
@@ -552,8 +396,8 @@ async def _back_up_table(apps: AsyncConnection, table: str) -> str:
         {"schema": constants.BACKUP_SCHEMA, "table": table},
     )
     kept = [SQL(".").join([schema, Identifier(backup)]) for backup in found.all()]
-    await _run(
-        apps,
+    await _run_statements(
+        apps_connection,
         [
             SQL("DROP TABLE {backup}").format(backup=backup).as_string()
             for backup in kept[constants.BACKUPS_KEPT :]
@@ -562,12 +406,12 @@ async def _back_up_table(apps: AsyncConnection, table: str) -> str:
     return f"{constants.BACKUP_SCHEMA}.{name}"
 
 
-async def _run(apps: AsyncConnection, statements: list[str]) -> None:
+async def _run_statements(apps_connection: AsyncConnection, statements: list[str]) -> None:
     """Run SQL that the app server wrote, or that backs up a table before it."""
     for statement in statements:
         try:
             # The driver reads a percent sign as the start of a parameter.
-            await apps.exec_driver_sql(statement.replace("%", "%%"))
+            await apps_connection.exec_driver_sql(statement.replace("%", "%%"))
         except DBAPIError as error:
             raise TableChangeError(
                 "Druks did not change the tables of the apps: "
@@ -576,36 +420,38 @@ async def _run(apps: AsyncConnection, statements: list[str]) -> None:
             ) from error
 
 
-async def _let_app_server_write(apps: AsyncConnection) -> None:
+async def _let_app_server_write_new_tables(apps_connection: AsyncConnection) -> None:
     """Give the login of the app server its rights on each table and each sequence that the login of
     the tables makes from now on."""
-    login = Identifier(get_login_name(apps.engine.url.database))
+    login = Identifier(get_app_server_login_name(apps_connection.engine.url.database))
     grants = [
         SQL("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT {grant} TO {login}")
         .format(grant=SQL(grant), login=login)
         .as_string()
         for grant in ("SELECT, INSERT, UPDATE, DELETE ON TABLES", "USAGE ON SEQUENCES")
     ]
-    await _run(apps, grants)
+    await _run_statements(apps_connection, grants)
 
 
-async def _copy_rows(core: AsyncConnection, apps: AsyncConnection, change: dict) -> None:
-    """Copy each row of the new table of ``change`` from core, in each column that both
+async def _copy_rows(
+    core_connection: AsyncConnection, apps_connection: AsyncConnection, new_table: dict
+) -> None:
+    """Copy each row of ``new_table`` from core, in each column that both
     tables have. Postgres writes the rows, so no value changes on the way. Then let the next
     row take the id that it would take in core. A run names its row by the id, so the id of
     a removed row would show the runs of that row."""
-    table = change["table"]
-    in_core = await core.run_sync(
+    table = new_table["table"]
+    in_core = await core_connection.run_sync(
         lambda connection: [column["name"] for column in inspect(connection).get_columns(table)]
     )
     names = {
         "table": Identifier(table),
         "columns": SQL(", ").join(
-            Identifier(column) for column in change["columns"] if column in in_core
+            Identifier(column) for column in new_table["columns"] if column in in_core
         ),
     }
-    source = (await core.get_raw_connection()).driver_connection
-    target = (await apps.get_raw_connection()).driver_connection
+    source = (await core_connection.get_raw_connection()).driver_connection
+    target = (await apps_connection.get_raw_connection()).driver_connection
     async with (
         source.cursor() as reader,
         target.cursor() as writer,
@@ -615,11 +461,13 @@ async def _copy_rows(core: AsyncConnection, apps: AsyncConnection, change: dict)
         async for data in rows:
             await copied.write(data)
     find_sequence = text("SELECT pg_get_serial_sequence(quote_ident(:table), :column)")
-    for column in change["columns"]:
+    for column in new_table["columns"]:
         named = {"table": table, "column": column}
-        if column in in_core and (name := await core.scalar(find_sequence, named)):
-            last = (await core.execute(text(f"SELECT last_value, is_called FROM {name}"))).one()
-            await apps.execute(
+        if column in in_core and (name := await core_connection.scalar(find_sequence, named)):
+            last = (
+                await core_connection.execute(text(f"SELECT last_value, is_called FROM {name}"))
+            ).one()
+            await apps_connection.execute(
                 text(
                     "SELECT setval("
                     "pg_get_serial_sequence(quote_ident(:table), :column), :value, :called)"
@@ -629,12 +477,15 @@ async def _copy_rows(core: AsyncConnection, apps: AsyncConnection, change: dict)
 
 
 async def _copy_linked_rows(
-    core: AsyncConnection, apps: AsyncConnection, moved_tables: list[dict]
+    core_connection: AsyncConnection, apps_connection: AsyncConnection, moved_tables: list[dict]
 ) -> None:
     """Copy the accounts, the sign-ins and the files that the rows of ``moved_tables`` name.
-    The order is that of ``add_copies``, so that the move and a request do not block each
+    The order is that of ``add_or_update_copies``, so that the move and a request do not block each
     other for good."""
-    async with AsyncSession(core) as core_session, AsyncSession(apps) as apps_session:
+    async with (
+        AsyncSession(core_connection) as core_session,
+        AsyncSession(apps_connection) as apps_session,
+    ):
         for linked, kind in COPIED_TABLES.items():
             ids = set()
             for change in moved_tables:
@@ -651,6 +502,6 @@ async def _copy_linked_rows(
             for start in range(0, len(ordered), _IDS_IN_ONE_READ):
                 named = {kind: ordered[start : start + _IDS_IN_ONE_READ]}
                 copies = await read_copies(core_session, **named)
-                await add_copies(apps_session, schemas.Copies.model_validate(copies))
+                await add_or_update_copies(apps_session, schemas.Copies.model_validate(copies))
         # This ends only the savepoint of the session, and not the transaction of the caller.
         await apps_session.commit()

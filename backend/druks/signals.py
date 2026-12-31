@@ -125,7 +125,7 @@ async def publish(name: str, /, **kwargs: Any) -> None:
     receiver of many signals knows which one it got. In the app server, core publishes the
     signal after the step or the route."""
     # The app server imports the workflows, which import this module.
-    from druks.app_server.replay import get_app_server_call
+    from druks.app_server.runs.replay import get_app_server_call
     from druks.db import db_session
 
     if call := get_app_server_call():

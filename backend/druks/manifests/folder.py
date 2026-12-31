@@ -19,7 +19,7 @@ from fastapi import FastAPI
 
 from druks import registry
 from druks.app_server.constants import INSTALL_LOCK
-from druks.app_server.packages import list_folders, read_record
+from druks.app_server.install.packages import list_package_folders, read_package_record
 from druks.exceptions import ObjectNotFound, ValidationError
 from druks.locks import lock
 from druks.settings import get_settings
@@ -129,7 +129,9 @@ def read_folder() -> tuple[dict[str, spec.Manifest], dict[str, list[str]]]:
     if manifests:
         data_dir = get_settings().data_dir
         installation = check.Installation(
-            manifests, lint=False, package_folders=list_folders(data_dir, read_record(data_dir))
+            manifests,
+            lint=False,
+            package_folders=list_package_folders(data_dir, read_package_record(data_dir)),
         )
         for refusal in installation.list_refusals():
             name, _, message = refusal.partition(": ")
@@ -288,7 +290,7 @@ async def check_workflow(
                 check.check_manifests,
                 [given],
                 installed,
-                package_folders=list_folders(data_dir, read_record(data_dir)),
+                package_folders=list_package_folders(data_dir, read_package_record(data_dir)),
             )
         except ManifestError as error:
             raise ManifestError(str(error).replace(f"{given}: ", "")) from error
@@ -382,12 +384,12 @@ def list_other_changed_files(file_name: str | None = None) -> list[dict] | None:
     is None for a file that is gone. A changed App file can change its tables. None with no
     app server, where each change waits for the next start of Druks."""
     # The install imports the workflows, and their models import this module.
-    from druks.app_server import install  # noqa: PLC0415
+    from druks.app_server.install import install  # noqa: PLC0415
 
     settings = get_settings()
     if settings.app_server_image:
         names = [name for name in install.list_changed_files() if name != file_name]
-        held = install.read_files(settings.manifests_dir)
+        held = install.read_file_texts(settings.manifests_dir)
         kinds = {name: get_identity(held[name])[0] for name in names if name in held}
         return [{"file": name, "kind": kinds.get(name)} for name in names]
 
@@ -402,7 +404,7 @@ async def change_file(api: FastAPI, path: Path, text: str) -> None:
     between the write and the end, so none takes a file that this one puts back. The caller
     holds the lock of the folder."""
     # The install imports the workflows, and their models import this module.
-    from druks.app_server import install  # noqa: PLC0415
+    from druks.app_server.install import install  # noqa: PLC0415
 
     has_app_server = bool(get_settings().app_server_image)
     async with lock(INSTALL_LOCK) if has_app_server else contextlib.nullcontext():
@@ -416,7 +418,7 @@ async def change_file(api: FastAPI, path: Path, text: str) -> None:
         if has_app_server:
             app_server = install.read_app_server(get_settings())
             try:
-                await install.install(api, can_keep_failed_apps=True, has_lock=True)
+                await install.install(api, can_keep_failed_apps=True, has_install_lock=True)
             except BaseException:
                 # A cancelled request can wait for no thread, so the file goes back here.
                 if install.read_app_server(get_settings()) != app_server:
@@ -491,7 +493,7 @@ async def remove_file(api: FastAPI, file_name: str) -> None:
             await asyncio.to_thread(
                 check.check_manifests,
                 others,
-                package_folders=list_folders(data_dir, read_record(data_dir)),
+                package_folders=list_package_folders(data_dir, read_package_record(data_dir)),
             )
         try:
             await change_file(api, path, "")

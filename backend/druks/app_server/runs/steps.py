@@ -21,15 +21,15 @@ CHECK_RETRIES: StepOptions = {
 }
 
 
-async def run_script(run: Workflow, operation: dict, call: dict) -> dict:
+async def run_script(run: Workflow, operation: dict, request: dict) -> dict:
     """Run the script of a step. The result holds what it printed, and the files that core
     stored for it, by the path that the script gave."""
     result = {"stdout": "", "files": {}}
     files = {}
 
-    async def read_answer(stdout: str, stderr_end: str) -> list[File]:
+    async def list_new_files(stdout: str, stderr_end: str) -> list[File]:
         output = {"stdout": stdout, "stderr_end": stderr_end}
-        answer = await ask_app_server(run, operation, call, "output", output=output)
+        answer = await ask_app_server(run, operation, request, "output", output=output)
         result["stdout"] = stdout
         files.update({path: File(path=path) for path in answer["files"]})
         return list(files.values())
@@ -38,7 +38,7 @@ async def run_script(run: Workflow, operation: dict, call: dict) -> dict:
     set_workspace(run)
     async with autocommit_session():
         await steps.check_held_sign_ins(run, step_name, operation["grants"])
-        await steps.run_script_in_box(run, step_name, operation, read_answer)
+        await steps.run_script_in_box(run, step_name, operation, list_new_files)
     return result | {"files": describe_files(files)}
 
 
@@ -56,7 +56,7 @@ async def call_service(run: Workflow, operation: dict) -> dict | None:
         return await steps.call_service(run, step_name, operation)
 
 
-async def read_pin(repo: str) -> dict:
+async def read_pinned_commit(repo: str) -> dict:
     """The commit of ``repo`` that each sandbox of a run works at."""
     async with autocommit_session():
         return await steps.get_pin(repo)
@@ -88,13 +88,13 @@ async def check_start_input(workflow: type[Workflow], input_: dict) -> None:
     if any(input_.get(name) for name, type_ in types.items() if type_ in ("user", "file")):
         await DBOS.run_step_async(
             StepOptions(name=f"{workflow.kind}.check_input", **CHECK_RETRIES),
-            check_input,
+            _check_users_and_files,
             workflow.kind,
             input_,
         )
 
 
-async def check_input(kind: str, input_: dict) -> None:
+async def _check_users_and_files(kind: str, input_: dict) -> None:
     """Refuse a start of the workflow ``kind`` with a user who cannot use its app, or with a
     file that its app does not have. The app server checked the rest of ``input_``."""
     workflow = registry.get_workflow(kind)
@@ -106,7 +106,7 @@ async def check_input(kind: str, input_: dict) -> None:
         raise FatalError(error.detail) from error
 
 
-async def check_values(run: Workflow, values: list[dict]) -> list[dict]:
+async def check_written_values(run: Workflow, values: list[dict]) -> list[dict]:
     """``values``, the users and the files that a step writes, each with the ``refusal`` of
     web, or None for a value that the app of ``run`` can take."""
     app = registry.get_app(run.app)

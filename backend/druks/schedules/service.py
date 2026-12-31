@@ -228,8 +228,7 @@ def list_answer_names(kind: str) -> list[str]:
         workflow = workflow_registry.get(kind)
         if workflow.manifest:
             return list_text_outputs(workflow.manifest)
-        if workflow._app_server_file:
-            return workflow._app_server_file["text_outputs"]
+        return workflow._list_app_server_text_outputs()
     return []
 
 

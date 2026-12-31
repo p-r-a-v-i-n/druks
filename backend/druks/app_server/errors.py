@@ -43,23 +43,31 @@ def dump_error(error: Exception) -> dict:
     return saved
 
 
-def load_error(name: str, saved: dict) -> Exception:
-    """The error of the operation ``name``, from what ``dump_error`` saved."""
-    message = saved["message"]
-    match saved["class"]:
+def load_error(operation_name: str, saved_error: dict) -> Exception:
+    """The error of the operation ``operation_name``, from what ``dump_error`` saved."""
+    message = saved_error["message"]
+    match saved_error["class"]:
         case "GateTimeout":
-            return durable_exceptions.GateTimeout(name)
+            return durable_exceptions.GateTimeout(operation_name)
         case "WaitTimeout":
-            return durable_exceptions.WaitTimeout(name)
+            return durable_exceptions.WaitTimeout(operation_name)
         case "WaitFailed":
-            return durable_exceptions.WaitFailed(name, saved["failure"])
+            return durable_exceptions.WaitFailed(operation_name, saved_error["failure"])
         case "PermissionDenied":
             return PermissionDenied(message)
         case "FatalError":
-            return exceptions.RunFailedError(message, code=saved["code"])
+            return exceptions.RunFailedError(message, code=saved_error["code"])
         case "HarnessInvalidOutputError":
             return HarnessInvalidOutputError(message)
         case error_class:
             return exceptions.OperationFailedError(
-                message, error_class=error_class, code=saved["code"]
+                message, error_class=error_class, code=saved_error["code"]
             )
+
+
+def get_failure_reason(error: Exception) -> str:
+    """Why the code of an app failed, as core shows it."""
+    # ast-grep-ignore: rule-3 -- the message of another error can hold a credential.
+    if isinstance(error, exceptions.NotInAppServerError):
+        return str(error)
+    return f"its own code raised {type(error).__name__}"

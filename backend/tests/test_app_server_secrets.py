@@ -19,11 +19,16 @@ import pytest
 import yaml
 from conftest import IDENTITY_HEADER, header_app
 from druks.accounts.models import Account, PersonalAccessToken
-from druks.app_server import constants, database, startup
+from druks.app_server import constants
 from druks.app_server.client import AppServerClient
-from druks.app_server.database import create_apps_database, get_login_name, set_login_password
 from druks.app_server.exceptions import AppServerNotReachedError, SecretsRefusedError
-from druks.app_server.secrets import get_app_server_secret, get_token
+from druks.app_server.install import database, startup
+from druks.app_server.install.database import (
+    create_apps_database,
+    get_app_server_login_name,
+    set_app_server_password,
+)
+from druks.app_server.install.secrets import get_app_server_secret, get_app_server_token
 from druks.database import create_engine_from_url
 from druks.mcp.constants import PROXY_MCP_URL
 from druks.settings import configure_settings
@@ -60,7 +65,7 @@ def apps_database(tmp_path, monkeypatch) -> Iterator[None]:
     def drop() -> None:
         with core.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
             connection.exec_driver_sql(f"DROP DATABASE IF EXISTS {name} WITH (FORCE)")
-            connection.exec_driver_sql(f"DROP ROLE IF EXISTS {get_login_name(name)}")
+            connection.exec_driver_sql(f"DROP ROLE IF EXISTS {get_app_server_login_name(name)}")
 
     drop()
     assert create_apps_database(core, apps)
@@ -80,7 +85,7 @@ async def _ask(tmp_path: Path, token: str, headers=None, **settings: object) -> 
 async def test_only_the_bearer_of_an_app_server_gets_secrets(
     apps_database, druks_db, tmp_path
 ) -> None:
-    token = get_token(make_settings(tmp_path), "app-server-1")
+    token = get_app_server_token(make_settings(tmp_path), "app-server-1")
     account = await Account.get_or_create(druks_db, "admin@example.com")
     _, access_token = await PersonalAccessToken.create(
         druks_db, account_id=account.id, name="agent"
@@ -103,7 +108,7 @@ async def test_two_app_servers_share_the_encryption_key_and_not_the_secret(
     settings = make_settings(tmp_path)
 
     first, second = [
-        (await _ask(tmp_path, get_token(settings, app_server_id))).json()
+        (await _ask(tmp_path, get_app_server_token(settings, app_server_id))).json()
         for app_server_id in ("app-server-1", "app-server-2")
     ]
 
@@ -119,17 +124,17 @@ async def test_the_database_url_opens_the_apps_database_as_the_app_server(
     settings = make_settings(tmp_path)
     core = create_engine_from_url(settings.database_url.get_secret_value())
     with core.begin() as connection:
-        set_login_password(connection, settings)
+        set_app_server_password(connection, settings)
     core.dispose()
 
-    answer = await _ask(tmp_path, get_token(settings, "app-server-1"))
+    answer = await _ask(tmp_path, get_app_server_token(settings, "app-server-1"))
 
     app_server = create_engine_from_url(answer.json()["database_url"])
     name = make_url(settings.apps_database_url.get_secret_value()).database
     with app_server.connect() as connection:
         row = connection.execute(text("SELECT current_database(), current_user")).one()
     app_server.dispose()
-    assert tuple(row) == (name, get_login_name(name))
+    assert tuple(row) == (name, get_app_server_login_name(name))
 
 
 @pytest.mark.parametrize(
@@ -143,7 +148,7 @@ async def test_an_app_server_dials_a_loopback_database_at_the_address_of_the_hos
 
     answer = await _ask(
         tmp_path,
-        get_token(make_settings(tmp_path), "app-server-1"),
+        get_app_server_token(make_settings(tmp_path), "app-server-1"),
         apps_database_url=f"postgresql+psycopg://core:core@{host}:5432/{name}",
         DRUKS_APPS_DATABASE_HOST="172.17.0.1",
     )
@@ -154,7 +159,7 @@ async def test_an_app_server_dials_a_loopback_database_at_the_address_of_the_hos
 async def test_an_installation_with_no_apps_database_gives_the_reason(druks_db, tmp_path) -> None:
     answer = await _ask(
         tmp_path,
-        get_token(make_settings(tmp_path), "app-server-1"),
+        get_app_server_token(make_settings(tmp_path), "app-server-1"),
         apps_database_url="postgresql+psycopg://core:core@localhost/app_server_test_missing",
     )
 
@@ -186,14 +191,18 @@ async def test_a_new_first_key_keeps_the_columns_readable_and_ends_the_old_beare
     def become_app_server(answer: httpx.Response) -> None:
         configure_settings(make_settings(tmp_path, secrets_key=answer.json()["secrets_key"]))
 
-    become_app_server(await _ask(tmp_path, get_token(old, "app-server-1"), secrets_key=KEYS[0]))
+    become_app_server(
+        await _ask(tmp_path, get_app_server_token(old, "app-server-1"), secrets_key=KEYS[0])
+    )
     with Session(apps) as session:
         session.add(_Note(id=1, body="hello"))
         session.commit()
 
-    refused = await _ask(tmp_path, get_token(old, "app-server-1"), secrets_key=rotated)
+    refused = await _ask(tmp_path, get_app_server_token(old, "app-server-1"), secrets_key=rotated)
     assert refused.status_code == 403
-    become_app_server(await _ask(tmp_path, get_token(new, "app-server-2"), secrets_key=rotated))
+    become_app_server(
+        await _ask(tmp_path, get_app_server_token(new, "app-server-2"), secrets_key=rotated)
+    )
     with Session(apps) as session:
         assert session.get(_Note, 1).body.decrypt() == "hello"
     apps.dispose()
@@ -262,7 +271,7 @@ async def test_an_app_server_starts_with_the_secrets_of_web(tmp_path, web) -> No
                 time.sleep(0.1)
         # The client refuses an answer that the app server signed with another secret.
         with pytest.raises(AppServerNotReachedError, match="no files"):
-            await AppServerClient(url, release="r1", secret=secret.encode()).check_setting(
+            await AppServerClient(url, release="r1", secret=secret.encode()).check_workflow_setting(
                 "probe.run", {}, "depth", 1
             )
     finally:

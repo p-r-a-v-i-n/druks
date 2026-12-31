@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 from drukbox_sdk import SandboxNotFoundError
-from druks.app_server import hosts, secrets
+from druks.app_server.install import hosts, secrets
 from druks.settings import Settings
 from druks.testing import make_settings
 
@@ -53,7 +53,7 @@ async def test_a_new_app_server_holds_only_the_bearer_that_web_takes_for_its_sec
     # The address where Drukbox published the port of the service, and its host.
     assert app_server == {"url": "http://127.0.0.1:32770", "host_id": "host-1"}
     [bearer] = drukbox.asked["secrets"].values()
-    assert bearer.value == secrets.get_token(settings, "app-server-1")
+    assert bearer.value == secrets.get_app_server_token(settings, "app-server-1")
     assert not [value for value in drukbox.asked["env"].values() if "app-server-1" in value]
     assert drukbox.is_closed
 

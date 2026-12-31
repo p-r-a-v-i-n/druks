@@ -8,7 +8,7 @@ from druks import registry, ui
 from druks.accounts.models import Account
 from druks.agents.enums import AgentKind
 from druks.agents.models import Agent
-from druks.app_server.pages import count_pages, read_rows
+from druks.app_server.pages import read_page_counts, read_run_rows
 from druks.browser.models import BrowserProfile
 from druks.chat.enums import ConversationKind, ConversationSource
 from druks.chat.models import Conversation, Message
@@ -84,7 +84,7 @@ async def get_waiting_counts(session: AsyncSession, account: Account) -> schemas
             select(waiting).where(waiting.c.app.in_(subjects))
         ):
             subjects[app_name].append({"subject_type": subject_type, "subject_id": subject_id})
-        counted = await count_pages(session, app_servered, subjects, account)
+        counted = await read_page_counts(session, app_servered, subjects, account)
         for app_name, page_counts in counted.items():
             by_page.update(page_counts)
             by_app[app_name] += sum(page_counts.values())
@@ -134,7 +134,7 @@ async def list_workflow_questions(
         .order_by(current.c.run_id.desc())
     )
     runs = (await session.execute(waiting)).all()
-    app_server_rows = await read_rows(session, runs, account)
+    app_server_rows = await read_run_rows(session, runs, account)
     subjects = await pages.list_subject_fields(runs, account, app_server_rows)
     questions = []
     for run, subject in zip(runs, subjects, strict=True):
@@ -288,7 +288,7 @@ async def list_workflow_updates(
 ) -> list[schemas.WorkflowUpdate]:
     statement = select_workflow_updates(account, await account.list_workflow_names())
     found = (await session.execute(statement)).all()
-    app_server_rows = await read_rows(session, found, account)
+    app_server_rows = await read_run_rows(session, found, account)
     deleted = await pages.list_deleted_rows(found, app_server_rows)
     rows = [
         row
@@ -373,7 +373,7 @@ async def list_answers(
     names = await account.list_workflow_names()
     statement = Run.select_answers(account, names, before=before, limit=limit)
     rows = (await session.execute(statement)).all()
-    app_server_rows = await read_rows(session, rows, account)
+    app_server_rows = await read_run_rows(session, rows, account)
     subjects = await pages.list_subject_fields(rows, account, app_server_rows)
     answers = []
     for row, subject in zip(rows, subjects, strict=True):

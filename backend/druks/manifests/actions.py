@@ -40,7 +40,7 @@ from druks.accounts.models import Account
 from druks.agents.models import Agent
 from druks.api.dependencies import SessionDep
 from druks.app_server.calls import current_route_call
-from druks.app_server.replay import get_app_server_call, get_core_refusal
+from druks.app_server.runs.replay import get_app_server_call, get_core_refusal
 from druks.app_server.schemas import AgentCopy
 from druks.apps import App
 from druks.chat.bots.dependencies import get_bot_user

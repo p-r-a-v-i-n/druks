@@ -10,7 +10,11 @@ from sqlalchemy import MetaData, create_engine
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy_encrypted_field import configure
 
-from druks.app_server.database import create_apps_database, open_copies, protect_table
+from druks.app_server.install.database import (
+    create_apps_database,
+    let_tables_login_write_copies,
+    revoke_app_server_rights,
+)
 from druks.db import db_session
 from druks.models import Base
 from druks.registry import get_app, iter_apps
@@ -40,8 +44,8 @@ def run_migrations(database_url: str, apps_database_url: str) -> None:
     if create_apps_database(core, apps):
         _, version_table, config = get_app_server_history(apps_database_url)
         command.upgrade(config, "head")
-        protect_table(apps, version_table)
-        open_copies(apps)
+        revoke_app_server_rights(apps, version_table)
+        let_tables_login_write_copies(apps)
     # With an app server, an install makes and changes these tables in the apps database.
     if get_settings().app_server_image:
         return

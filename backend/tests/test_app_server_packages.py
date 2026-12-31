@@ -14,8 +14,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
-from druks.app_server import constants, packages
+from druks.app_server import constants
 from druks.app_server.exceptions import InstallError
+from druks.app_server.install import packages
 
 # A build backend with no dependency, so that the build uses no network.
 BACKEND = """
@@ -155,11 +156,13 @@ def test_only_a_new_commit_changes_the_time_of_a_package(tmp_path):
         }
 
     first = make_record(billing="1", reports="1")
-    packages.mark_changes(first, {"packages": []})
+    packages.set_code_change_times(first, {"packages": []})
     second = make_record(billing="1", reports="2")
-    packages.mark_changes(second, first)
+    packages.set_code_change_times(second, first)
 
-    before, after = (packages.read_changes(tmp_path, record) for record in (first, second))
+    before, after = (
+        packages.read_code_change_times(tmp_path, record) for record in (first, second)
+    )
     # Both packages have the first name ``acme``.
     assert after["acme.billing"] == before["acme.billing"]
     assert after["acme.reports"] > before["acme.reports"]
@@ -246,22 +249,24 @@ async def test_the_token_goes_only_to_the_server_of_the_repository():
 
 def test_packages_that_are_too_large_are_refused(monkeypatch):
     monkeypatch.setattr(constants, "MAX_PACKAGES_BYTES", 2 * 1024**2)
-    packages.check_size([bytes(1024**2), bytes(1024**2)])
+    packages.check_packages_size([bytes(1024**2), bytes(1024**2)])
 
     with pytest.raises(InstallError, match="The packages have 3 MB, .* takes at most 2 MB"):
-        packages.check_size([bytes(2 * 1024**2), bytes(1024**2)])
+        packages.check_packages_size([bytes(2 * 1024**2), bytes(1024**2)])
 
 
 @pytest.mark.parametrize("name", ["../acme-1.0-py3-none-any.whl", "acme.txt"])
 def test_a_wheel_with_the_name_of_another_path_is_refused(tmp_path, name):
     with pytest.raises(InstallError, match="gave a wheel with the name"):
-        packages.save_wheels(tmp_path, packages.read_record(tmp_path), {name: b""}, None, "v1")
+        packages.save_wheels(
+            tmp_path, packages.read_package_record(tmp_path), {name: b""}, None, "v1"
+        )
     assert not list(tmp_path.glob("*.whl"))
 
 
 def test_an_app_server_of_another_image_finds_the_dependencies_again(tmp_path):
     record = packages.save_wheels(
-        tmp_path, packages.read_record(tmp_path), {"b.whl": b"b"}, None, "v1"
+        tmp_path, packages.read_package_record(tmp_path), {"b.whl": b"b"}, None, "v1"
     )
 
     assert packages.is_resolved(record, "v1")
@@ -272,7 +277,7 @@ def test_an_app_server_of_another_image_finds_the_dependencies_again(tmp_path):
 
 def test_only_a_package_that_an_install_added_can_go_away(tmp_path):
     with pytest.raises(InstallError, match="No install added the package acme"):
-        packages.remove_package(packages.read_record(tmp_path), "acme")
+        packages.remove_package(packages.read_package_record(tmp_path), "acme")
 
 
 async def test_a_command_loads_an_app_file_whose_package_only_the_app_server_has(tmp_path):
@@ -285,10 +290,10 @@ async def test_a_command_loads_an_app_file_whose_package_only_the_app_server_has
     (manifests / "orders.yaml").write_text(ORDERS_SERVICE)
     (manifests / "watcher.yaml").write_text(ORDERS_WATCHER)
     record = {"image": "", "packages": [{"wheel": "a1"}], "wheels": {"a1": "a.whl"}}
-    package = packages.list_folders(tmp_path, record)[0] / "acme_guests"
+    package = packages.list_package_folders(tmp_path, record)[0] / "acme_guests"
     package.mkdir(parents=True)
     (package / "__init__.py").touch()
-    packages.save_record(tmp_path, record)
+    packages.save_package_record(tmp_path, record)
     (tmp_path / "druks.toml").write_text("[apps.field_notes]\nenabled = false\n")
 
     done = await asyncio.to_thread(

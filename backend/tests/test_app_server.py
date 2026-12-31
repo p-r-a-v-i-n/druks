@@ -19,17 +19,18 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from alembic import command
-from druks.app_server import client, instructions
-from druks.app_server.answers import get_retry_position
+from druks.app_server import client
 from druks.app_server.constants import BACKUP_SCHEMA
-from druks.app_server.database import (
-    get_login_name,
+from druks.app_server.install.database import (
+    get_app_server_login_name,
     get_tables_login_name,
-    open_copies,
+    let_tables_login_write_copies,
     set_tables_password,
 )
 from druks.app_server.models import Receipt
-from druks.app_server.signature import is_signed, sign
+from druks.app_server.runs import instructions
+from druks.app_server.runs.answers import get_retry_position
+from druks.app_server.signature import is_valid_signature, sign
 from druks.database import create_engine_from_url, get_app_server_history
 from druks.durable.exceptions import FatalError
 from druks.testing import TEST_DATABASE_URL, worker_name
@@ -217,6 +218,24 @@ def empty_app_server(tmp_path_factory) -> Iterator[AppServer]:
         yield app_server
 
 
+@pytest.mark.parametrize(
+    ("module", "other_side"),
+    [
+        ("app", ["events", "install.table_changes", "pages", "routes", "webhooks"]),
+        ("apps", ["api", "deliveries", "reads", "settings", "subscribers"]),
+        ("install.install", ["install.table_sql"]),
+    ],
+)
+def test_web_and_the_app_server_load_no_module_of_the_other_side(module, other_side):
+    names = [f"druks.app_server.{name}" for name in other_side]
+    code = (
+        f"import sys, druks.app_server.{module}; "
+        f"print([name for name in {names} if name in sys.modules])"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert result.stdout.strip() == "[]", result.stderr
+
+
 def test_health_with_no_signature_is_ready_and_says_nothing(empty_app_server):
     answer = empty_app_server.client.get("/_druks/health")
 
@@ -230,7 +249,7 @@ def test_a_signed_request_gets_a_signed_answer(empty_app_server):
 
     assert answer.json() == {"protocol": "2", "release": "r1", "files": None, "apps": []}
     assert answer.headers["druks-protocol"] == "2"
-    assert is_signed(
+    assert is_valid_signature(
         answer.headers["druks-signature"], SECRET, "GET", "/_druks/health", answer.content
     )
 
@@ -2034,7 +2053,7 @@ def apps_engine() -> Iterator[Engine]:
         apps_database_url=SecretStr(engine.url.render_as_string(hide_password=False)),
         secrets_key=SecretStr(os.environ["DRUKS_SECRETS_KEY"]),
     )
-    logins = (tables, get_login_name(name))
+    logins = (tables, get_app_server_login_name(name))
     with engine.begin() as connection:
         for login in logins:
             if not connection.scalar(
@@ -2046,7 +2065,7 @@ def apps_engine() -> Iterator[Engine]:
         for schema in ("public", BACKUP_SCHEMA):
             connection.execute(text(f"GRANT CREATE, USAGE ON SCHEMA {schema} TO {tables}"))
         set_tables_password(connection, settings)
-    open_copies(engine)
+    let_tables_login_write_copies(engine)
     yield engine
     engine.dispose()
     with server.connect() as connection:
@@ -2423,7 +2442,7 @@ async def test_web_calls_again_after_an_error_of_a_proxy_and_takes_no_unsigned_a
     read_rows = AsyncMock(return_value={})
 
     with pytest.raises(FatalError, match="no right signature: HTTP 200"):
-        await app_server_client.take_step("r", {"text": "any"}, read_rows)
+        await app_server_client.send_step_request("r", {"text": "any"}, read_rows)
 
     # The second try sends the rows as they are then.
     assert len(receiver.requests) == read_rows.await_count == 2
@@ -2437,7 +2456,7 @@ async def test_a_long_call_starts_the_time_to_give_up_again(receiver, monkeypatc
 
     # The third answer has no signature, so the call got past the second failure.
     with pytest.raises(FatalError, match="HTTP 200"):
-        await app_server_client.take_step("r", {"text": "any"}, read_copies)
+        await app_server_client.send_step_request("r", {"text": "any"}, read_copies)
 
 
 async def test_a_request_that_an_install_held_goes_to_the_new_app_server(app_server):
@@ -2447,7 +2466,7 @@ async def test_a_request_that_an_install_held_goes_to_the_new_app_server(app_ser
     await asyncio.sleep(0)
 
     app_server_client.switch_to(app_server.url, release="r1", secret=SECRET)
-    app_server_client.release_requests()
+    app_server_client.resume_requests()
 
     assert await held == {}
 
@@ -2456,7 +2475,7 @@ async def test_an_app_server_with_another_secret_fails_the_run_at_once(app_serve
     app_server_client = client.AppServerClient(app_server.url, release="r1", secret=b"another")
 
     with pytest.raises(FatalError, match="HTTP 401 .* DRUKS_APP_SERVER_SECRET"):
-        await app_server_client.take_step("r", {}, read_copies)
+        await app_server_client.send_step_request("r", {}, read_copies)
 
 
 @pytest.mark.parametrize("kind", ["probe.draw_in_step", "probe.ask_in_step", "probe.ask_in_run"])
@@ -2543,9 +2562,9 @@ async def test_an_app_server_that_cannot_reach_its_receipts_runs_no_step(
         answer = app_server.post_step("r", "bulletin.deliver", subject=subject)
 
         with pytest.raises(FatalError, match="does not answer: the app server had an error"):
-            await client.AppServerClient(app_server.url, release="r1", secret=SECRET).take_step(
-                "r", json.loads(answer.request.content), read_copies
-            )
+            await client.AppServerClient(
+                app_server.url, release="r1", secret=SECRET
+            ).send_step_request("r", json.loads(answer.request.content), read_copies)
 
     assert answer.status_code == 500
     assert receiver.requests == []

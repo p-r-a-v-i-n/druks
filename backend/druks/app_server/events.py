@@ -38,18 +38,18 @@ _MAX_WAIT_SECONDS = 10 * 60
 
 def connect_events(manifest: dict) -> None:
     """Listen to each event that an app or a Workflow file of ``manifest`` takes."""
-    takers = defaultdict(lambda: defaultdict(list))
+    filters_by_topic = defaultdict(lambda: defaultdict(list))
     for app in manifest["apps"]:
         if app["status"] != "loaded":
             continue
         for taken in app["subscriptions"]:
-            takers[taken["topic"]][app["name"], None].append(taken["filters"])
+            filters_by_topic[taken["topic"]][app["name"], None].append(taken["filters"])
     for workflow in manifest["workflows"]:
         for taken in workflow["subscriptions"]:
-            takers[taken["topic"]][None, workflow["kind"]].append(taken["filters"])
-    for topic, owners in takers.items():
+            filters_by_topic[taken["topic"]][None, workflow["kind"]].append(taken["filters"])
+    for topic, filters_by_owner in filters_by_topic.items():
         # The receiver has no other reference.
-        signal(topic).connect(_make_receiver(owners), weak=False)
+        signal(topic).connect(_make_receiver(filters_by_owner), weak=False)
 
 
 def disconnect_events() -> None:
@@ -61,26 +61,26 @@ def disconnect_events() -> None:
                 event.disconnect(receiver)
 
 
-def _make_receiver(owners: dict[tuple[str | None, str | None], list[dict]]):
+def _make_receiver(filters_by_owner: dict[tuple[str | None, str | None], list[dict]]):
     async def receive(topic: str, /, **published) -> None:
         try:
             facts = to_json_value(published)
         except ValueError as error:
-            names = [app or workflow for app, workflow in owners]
+            names = [app or workflow for app, workflow in filters_by_owner]
             logger.error("%s cannot take the event %s: %s", ", ".join(names), topic, error)
             return
         taking = [
             owner
-            for owner, all_filters in owners.items()
+            for owner, all_filters in filters_by_owner.items()
             if any(matches(facts, filters) for filters in all_filters)
         ]
         if taking:
-            await _enqueue(topic, facts, taking)
+            await _save_jobs(topic, facts, taking)
 
     return receive
 
 
-async def _enqueue(topic: str, facts: dict, owners: list[tuple[str | None, str | None]]) -> None:
+async def _save_jobs(topic: str, facts: dict, owners: list[tuple[str | None, str | None]]) -> None:
     """Save a job for each of ``owners`` in the transaction of the publish."""
     # The depth of a run limits a chain with runs in it.
     number = 1 if workflows.current_workflow.get(None) else event_number.get() + 1
@@ -93,7 +93,7 @@ async def _enqueue(topic: str, facts: dict, owners: list[tuple[str | None, str |
         return
     delivery = context.current_delivery.get()
 
-    async def describe(session: AsyncSession) -> dict:
+    async def describe_event(session: AsyncSession) -> dict:
         cause = await workflows.get_cause(session)
         return {
             "topic": topic,
@@ -105,7 +105,7 @@ async def _enqueue(topic: str, facts: dict, owners: list[tuple[str | None, str |
             "number": number,
         }
 
-    async def enqueue(session: AsyncSession, event: dict, publish_id: str) -> None:
+    async def enqueue_jobs(session: AsyncSession, event: dict, publish_id: str) -> None:
         for app, workflow in owners:
             options: EnqueueOptions = {
                 "workflow_name": EVENT_WORKFLOW,
@@ -117,15 +117,15 @@ async def _enqueue(topic: str, facts: dict, owners: list[tuple[str | None, str |
     async def enqueue_in_step(session: AsyncSession) -> None:
         # Another try of the checkpoint has the same id, so it makes no second job.
         publish_id = f"{DBOS.workflow_id}:{DBOS.step_id}"
-        await enqueue(session, await describe(session), publish_id)
+        await enqueue_jobs(session, await describe_event(session), publish_id)
 
     is_in_body = DBOS.workflow_id and not DBOS.step_status
     if is_in_body and topic != WorkflowEvent.SCHEDULED:
         await file_steps.run_recorded(f"{topic}.send", enqueue_in_step)
         return
     async with bound_session() as session:
-        event = await describe(session)
-        saving = enqueue(session, event, str(uuid7()))
+        event = await describe_event(session)
+        saving = enqueue_jobs(session, event, str(uuid7()))
         if is_in_body:
             # A replay of a start does not publish it again, so it must find no checkpoint
             # here. DBOS refuses an enqueue in a body, and with no context it sees none.
@@ -135,11 +135,11 @@ async def _enqueue(topic: str, facts: dict, owners: list[tuple[str | None, str |
 
 
 @DBOS.workflow(name=EVENT_WORKFLOW)
-async def send_event(app: str | None, workflow: str | None, event: dict) -> None:
-    """Give ``event`` to ``app`` or to the Workflow file ``workflow`` of the app server, and do
-    what the app server answers. Core tries for a day."""
+async def run_event_job(app_name: str | None, workflow_kind: str | None, event: dict) -> None:
+    """Give ``event`` to the app ``app_name`` or to the Workflow file ``workflow_kind`` of the app
+    server, and do what the app server answers. Core tries for a day."""
     topic = event["topic"]
-    owner = app or workflow
+    owner = app_name or workflow_kind
     published_at = datetime.fromisoformat(event["published_at"])
 
     def has_time_left(error: Exception) -> bool:
@@ -156,7 +156,7 @@ async def send_event(app: str | None, workflow: str | None, event: dict) -> None
     try:
         answer = await DBOS.run_step_async(
             StepOptions(name="send", **retries),
-            partial(_ask, app, workflow, event | {"id": DBOS.workflow_id}),
+            partial(_send_to_owner, app_name, workflow_kind, event | {"id": DBOS.workflow_id}),
         )
     except dbos_error.DBOSException:
         # Such as a cancel. No other try can repair the job itself.
@@ -174,28 +174,31 @@ async def send_event(app: str | None, workflow: str | None, event: dict) -> None
     await do_actions(answer["actions"])
 
 
-async def _ask(app: str | None, workflow: str | None, event: dict) -> dict:
+async def _send_to_owner(app_name: str | None, workflow_kind: str | None, event: dict) -> dict:
     """The answer of the release that the app server serves now."""
-    owner = registry.app_registry.get(app) if app else registry.workflow_registry.get(workflow)
+    if app_name:
+        owner = registry.app_registry.get(app_name)
+    else:
+        owner = registry.workflow_registry.get(workflow_kind)
     if not owner:
-        raise FatalError(f"Druks has no app and no Workflow file {app or workflow}.")
+        raise FatalError(f"Druks has no app and no Workflow file {app_name or workflow_kind}.")
     sign_in = None
     async with step_session() as session:
         if sign_in_id := event["facts"].get("sign_in"):
-            sign_in = await file_steps.read_sign_in(sign_in_id, [owner] if app else [])
+            sign_in = await file_steps.read_sign_in(sign_in_id, [owner] if app_name else [])
         copies = await read_copies(
             session,
-            accounts=[event["account_id"]],
-            sign_ins=[sign_in.id] if sign_in else [],
-            app=owner if app else None,
+            account_ids=[event["account_id"]],
+            sign_in_ids=[sign_in.id] if sign_in else [],
+            app=owner if app_name else None,
         )
-        overrides = await SettingsOverride.get_app_overrides(session, app)
-    return await owner.app_server.send_event(
+        overrides = await SettingsOverride.get_app_overrides(session, app_name)
+    return await owner.app_server.send_event_request(
         event
         | {
             "release": owner.app_server.release,
-            "app": app,
-            "workflow": workflow,
+            "app": app_name,
+            "workflow": workflow_kind,
             "sign_in": asdict(sign_in) if sign_in else None,
             "copies": copies,
             "overrides": overrides,

@@ -9,6 +9,10 @@ from dbos import DBOS, StepOptions
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from druks import registry, workflows
+from druks.app_server.copies import read_current_fields
+from druks.app_server.errors import load_error
+from druks.app_server.exceptions import RunFailedError
+from druks.app_server.schemas import SavedFile
 from druks.browser.enums import BrowserClient
 from druks.browser.sessions import BrowserSession
 from druks.durable.exceptions import FatalError
@@ -20,23 +24,18 @@ from druks.schemas import InstructionOutput
 from druks.services.base import ScopedService, ServiceField
 from druks.workspaces import RepoWorkspace, Workspace
 
-from .copies import read_current
-from .errors import load_error
-from .exceptions import RunFailedError
-from .schemas import SavedFile
-
 logger = logging.getLogger(__name__)
 
 
 class AppServerCallCode(workflows.CallCode):
     """The ``CallCode`` of ``operation``, an instruction that the body of ``run`` called. The
-    app server answers for its code. ``call`` is the call that the app server answered with the
-    operation."""
+    app server answers for its code. ``request`` is the one that the app server answered with
+    the operation."""
 
-    def __init__(self, run: workflows.Workflow, operation: dict, call: dict) -> None:
+    def __init__(self, run: workflows.Workflow, operation: dict, request: dict) -> None:
         self.workflow = run
         self.operation = operation
-        self.call = call
+        self.request = request
         self.files = [File(id=id) for id in operation["files"]]
 
     def get_schema(self) -> dict:
@@ -49,7 +48,7 @@ class AppServerCallCode(workflows.CallCode):
             self.override = await resolve_override(name, repo=self.operation["repo"])
 
     async def render(self, runner: Workspace, call_id: str) -> str:
-        answer = await self._ask(
+        answer = await self._ask_app_server(
             "prompt",
             ssh_username=runner.host.ssh_username,
             paths={file.id: await file.upload(runner.host, call_id) for file in self.files},
@@ -58,13 +57,13 @@ class AppServerCallCode(workflows.CallCode):
         return answer["text"]
 
     async def read_output(self, output: object, runner: Workspace, call_id: str) -> None:
-        answer = await self._ask("output", output=output)
+        answer = await self._ask_app_server("output", output=output)
         saved = {}
         if "files" in answer:
             files = {path: File(path=path) for path in answer["files"]}
             await self._save_files(list(files.values()), runner, call_id)
             saved = describe_files(files)
-            answer = await self._ask("output", output=output, files=saved)
+            answer = await self._ask_app_server("output", output=output, files=saved)
         self.event = answer["event"]
         self.artifact = answer["artifact"]
         # The app server reads the output again on each replay, with the contract.
@@ -73,18 +72,20 @@ class AppServerCallCode(workflows.CallCode):
     def get_result(self) -> dict:
         return self.result
 
-    async def _ask(self, asks: str, **facts: object) -> dict:
-        return await ask_app_server(self.workflow, self.operation, self.call, asks, **facts)
+    async def _ask_app_server(self, asks: str, **facts: object) -> dict:
+        return await ask_app_server(self.workflow, self.operation, self.request, asks, **facts)
 
 
 async def ask_app_server(
-    run: workflows.Workflow, operation: dict, call: dict, asks: str, **facts: object
+    run: workflows.Workflow, operation: dict, request: dict, asks: str, **facts: object
 ) -> dict:
-    """What the app server answers about ``operation`` while core does it. ``call`` is the call that
-    the app server answered with the operation."""
+    """What the app server answers about ``operation`` while core does it. ``request`` is the one
+    that the app server answered with the operation."""
     question = {"op": operation["op"], "name": operation["name"], "asks": asks, **facts}
-    answer = await run.app_server.take_step(
-        run.workflow_id, call | {"question": question}, partial(read_current, run, call)
+    answer = await run.app_server.send_step_request(
+        run.workflow_id,
+        request | {"question": question},
+        partial(read_current_fields, run, request),
     )
     if answer["op"] in ("failed", "mismatch"):
         raise get_end_error(answer)
@@ -108,7 +109,7 @@ def set_workspace(run: workflows.Workflow, checkout: dict | None = None) -> None
         run.workspace_class = RepoWorkspace
 
 
-async def run_instruction(run: workflows.Workflow, operation: dict, call: dict) -> dict:
+async def run_instruction(run: workflows.Workflow, operation: dict, request: dict) -> dict:
     """Run the instruction that the body of ``run`` called. Its result is the output of the
     agent, and the files that core stored for it, by the path that the agent gave."""
     if "error" in operation:
@@ -147,7 +148,7 @@ async def run_instruction(run: workflows.Workflow, operation: dict, call: dict) 
         step=operation["step"],
         secrets=secrets,
         agent_services=operation["agent_services"],
-        _code=AppServerCallCode(run, operation, call),
+        _code=AppServerCallCode(run, operation, request),
     )
 
 

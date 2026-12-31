@@ -332,7 +332,7 @@ async def list_deleted_rows(
 ) -> set[tuple[str, str, str]]:
     """The app, the subject type and the id of each row of ``runs`` that does not exist. A
     row that exists and that the caller cannot see is not one of them. ``app_server_rows`` is what
-    ``app_server.pages.read_rows`` gives for ``runs``."""
+    ``app_server.pages.read_run_rows`` gives for ``runs``."""
     deleted = {
         (app, *identity)
         for app, rows in app_server_rows.items()
@@ -1967,7 +1967,7 @@ async def list_subject_fields(
     """What an item of the Inbox shows of the row of each of ``runs``: its title, its
     identity and the links to its parents. A row of an App file can change or disappear, or
     be one that ``account`` cannot see. Such a row gives no title and no identity, so the
-    item opens the run. ``app_server_rows`` is what ``app_server.pages.read_rows`` gives for
+    item opens the run. ``app_server_rows`` is what ``app_server.pages.read_run_rows`` gives for
     ``runs`` or for more of them."""
     rows = {
         app.name: await get_rows_by_identity(app, identities, account)
@@ -1986,7 +1986,7 @@ async def list_subject_fields(
                 subject |= {**shown, "title": title, "parents": app_server_row["parents"]}
         elif run.subject_id and app not in rows:
             # The app server did not say whether the caller sees an owned row.
-            if not (workflow._app_server_row and workflow._has_owned_rows()):
+            if not (workflow._has_rows_in_app_server() and workflow._has_owned_rows()):
                 subject |= {**shown, "title": run.subject_key}
         elif run.subject_id and identity in rows[app]:
             row = rows[app][identity]

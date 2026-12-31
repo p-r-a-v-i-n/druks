@@ -11,17 +11,17 @@ from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from druks import database as druks_database
 from druks import doctor
-from druks.app_server import database
-from druks.app_server.database import (
+from druks.app_server.exceptions import AppsDatabaseError
+from druks.app_server.install import database
+from druks.app_server.install.database import (
     create_apps_database,
-    get_login_password,
-    get_tables_url,
-    set_login_password,
+    get_app_server_password,
+    get_tables_login_url,
+    set_app_server_password,
     set_tables_password,
 )
-from druks.app_server.exceptions import AppsDatabaseError
+from druks.app_server.install.secrets import let_app_server_open_database
 from druks.app_server.models import AppsBase
-from druks.app_server.secrets import open_apps_database
 from druks.database import create_engine_from_url, run_migrations
 from druks.manifests import tables
 from druks.settings import Settings
@@ -96,12 +96,14 @@ def _migrate(settings: Settings) -> None:
 async def _start_web(settings: Settings) -> None:
     core = create_async_engine(settings.database_url.get_secret_value(), poolclass=NullPool)
     async with core.begin() as connection:
-        await connection.run_sync(set_login_password, settings)
+        await connection.run_sync(set_app_server_password, settings)
         await connection.run_sync(set_tables_password, settings)
 
 
 def _connect_app_server(server: SimpleNamespace, settings: Settings, name: str = APPS):
-    url = server.url.set(username=APP_SERVER, password=get_login_password(settings), database=name)
+    url = server.url.set(
+        username=APP_SERVER, password=get_app_server_password(settings), database=name
+    )
     return create_engine_from_url(url).connect()
 
 
@@ -204,7 +206,7 @@ async def test_a_new_first_key_changes_the_password_at_the_start_of_web(tmp_path
     _connect_app_server(server, new).close()
     # A later removal of the old key keeps the password.
     alone = _settings(tmp_path, server, secrets_key=KEYS[1])
-    assert get_login_password(new) == get_login_password(alone)
+    assert get_app_server_password(new) == get_app_server_password(alone)
     with pytest.raises(OperationalError, match="password authentication failed"):
         _connect_app_server(server, old)
 
@@ -219,7 +221,7 @@ async def test_web_starts_when_another_login_made_the_login_of_the_app_server(
 
     with pytest.raises(OperationalError, match="password authentication failed"):
         create_engine_from_url(
-            server.url.set(username=APP_SERVER, password=get_login_password(settings))
+            server.url.set(username=APP_SERVER, password=get_app_server_password(settings))
         ).connect()
 
 
@@ -255,10 +257,10 @@ def test_the_app_server_opens_its_database_after_the_sql_that_the_refusal_gives(
 
     with core.begin() as connection:
         with pytest.raises(AppsDatabaseError) as refused:
-            open_apps_database(connection, settings)
+            let_app_server_open_database(connection, settings)
         _, _, sql = str(refused.value).partition("of the server: ")
         server.admin.exec_driver_sql(sql)
-        open_apps_database(connection, settings)
+        let_app_server_open_database(connection, settings)
     core.dispose()
 
     _connect_app_server(server, settings).close()
@@ -271,7 +273,7 @@ def test_the_app_server_gets_no_apps_database_of_another_owner(tmp_path, server)
     assert not create_apps_database(core, apps)
 
     with core.connect() as connection, pytest.raises(AppsDatabaseError, match="installer again"):
-        open_apps_database(connection, settings)
+        let_app_server_open_database(connection, settings)
     core.dispose()
 
 
@@ -284,7 +286,7 @@ async def test_the_login_of_the_tables_makes_tables_and_has_no_other_right(
         _migrate(settings)
     await _start_web(settings)
 
-    tables = create_engine_from_url(get_tables_url(settings).render_as_string(False))
+    tables = create_engine_from_url(get_tables_login_url(settings).render_as_string(False))
     with tables.connect() as connection:
         connection.exec_driver_sql(
             "CREATE TABLE notes_note (id serial PRIMARY KEY, owner varchar REFERENCES accounts)"
@@ -307,10 +309,10 @@ async def test_the_login_of_the_tables_makes_tables_and_has_no_other_right(
                 connection.exec_driver_sql(statement)
             connection.rollback()
     tables.dispose()
-    login = get_tables_url(settings).username
+    login = get_tables_login_url(settings).username
     with pytest.raises(OperationalError, match="permission denied for database"):
         create_engine_from_url(
-            server.url.set(username=login, password=get_tables_url(settings).password)
+            server.url.set(username=login, password=get_tables_login_url(settings).password)
         ).connect()
     assert server.admin.exec_driver_sql(
         f"SELECT rolsuper, rolcreaterole FROM pg_roles WHERE rolname = '{login}'"
